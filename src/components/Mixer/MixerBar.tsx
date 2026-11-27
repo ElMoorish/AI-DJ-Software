@@ -242,8 +242,11 @@ Click: set at playhead, snapped to the beat · Alt+click: exact position`}
                 fontSize: 8.5, fontWeight: 800, letterSpacing: '0.02em', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
                 cursor: ready ? 'pointer' : 'default',
                 background: cue ? `${color}30` : 'transparent',
-                border: cue ? `1px solid ${color}90` : '1px dashed rgba(255,255,255,0.12)',
-                borderBottom: cue && cue.source === 'user' ? `2px solid ${color}` : undefined,
+                // Longhand only: mixing `border` with `borderBottom` breaks React re-renders.
+                borderStyle: cue ? 'solid' : 'dashed',
+                borderColor: cue ? `${color}90` : 'rgba(255,255,255,0.12)',
+                borderWidth: cue && cue.source === 'user' ? '1px 1px 2px 1px' : '1px',
+                borderBottomColor: cue && cue.source === 'user' ? color : undefined,
                 color: cue ? color : 'var(--text-muted)',
                 opacity: cue && cue.basis === 'phrase-grid' ? 0.75 : 1,
               }}
