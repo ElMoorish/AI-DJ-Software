@@ -32,6 +32,8 @@ out.txt
 *177*.png
 renders/
 test_*.py
+# ...but keep the real sidecar test suite
+!ml-sidecar/tests/test_*.py
 check_*.js
 get_failures.js
 fix_db.py

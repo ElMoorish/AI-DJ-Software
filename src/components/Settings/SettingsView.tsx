@@ -71,6 +71,109 @@ const MODEL_NAMES: Record<string, { label: string; description: string }> = {
   beat_detector: { label: 'Beat / BPM Detector', description: 'Onset detection' },
 };
 
+/* ── Beat & structure engine (Beat This! / MERT / VRAM) ───────────── */
+interface StructureModelStatus {
+  online: boolean;
+  error?: string;
+  gpu?: { torch: string | null; cuda: boolean; device_name: string | null; free_mb: number; total_mb: number };
+  beat_this?: { installed: boolean; weights_cached: boolean; checkpoint: string; device: string; device_reason: string; min_free_vram_mb: number };
+  mert?: { enabled: boolean; weights_cached: boolean; license: string; device: string; device_reason: string; min_free_vram_mb: number };
+  active?: { beats: string; structure: string };
+}
+
+const StatusRow: React.FC<{ title: string; detail: string; state: 'ok' | 'warn' | 'off'; badge: string }> = ({ title, detail, state, badge }) => {
+  const c = state === 'ok' ? 'var(--success)' : state === 'warn' ? '#ffd740' : 'var(--text-muted)';
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '10px 14px', borderRadius: 8, background: 'rgba(255,255,255,0.02)', border: '1px solid rgba(255,255,255,0.06)' }}>
+      <div style={{ width: 8, height: 8, borderRadius: '50%', background: c, flexShrink: 0 }} />
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)' }}>{title}</div>
+        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{detail}</div>
+      </div>
+      <span style={{ fontSize: 10, fontWeight: 700, letterSpacing: '0.05em', padding: '3px 8px', borderRadius: 100, textTransform: 'uppercase', color: c, background: 'rgba(255,255,255,0.04)' }}>{badge}</span>
+    </div>
+  );
+};
+
+const StructureEngineSection: React.FC = () => {
+  const [st, setSt] = useState<StructureModelStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+  const refresh = () => {
+    setBusy(true);
+    ipc.invoke('models:structure-status')
+      .then((s: StructureModelStatus) => setSt(s))
+      .catch((e: any) => setSt({ online: false, error: e?.message ?? String(e) }))
+      .finally(() => setBusy(false));
+  };
+  useEffect(() => {
+    refresh();
+    const t = setInterval(refresh, 5000); // VRAM changes as other apps run
+    return () => clearInterval(t);
+  }, []);
+
+  const gpu = st?.gpu;
+  const usedPct = gpu && gpu.total_mb ? Math.round(100 * (1 - gpu.free_mb / gpu.total_mb)) : 0;
+  const bt = st?.beat_this;
+  const mert = st?.mert;
+
+  return (
+    <section style={{ marginBottom: 36 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 }}>
+        <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: '0.12em', textTransform: 'uppercase', color: 'var(--text-muted)' }}>
+          Beat &amp; Structure Analysis
+        </div>
+        <button className="btn" onClick={refresh} disabled={busy} style={{ fontSize: 11, padding: '4px 10px' }}>{busy ? 'Checking…' : 'Refresh'}</button>
+      </div>
+      <Card>
+        {!st ? (
+          <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>Checking…</div>
+        ) : !st.online ? (
+          <StatusRow title="ML sidecar offline" detail={st.error ?? 'Not reachable on 127.0.0.1:7433'} state="off" badge="Offline" />
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ padding: '10px 14px', borderRadius: 8, background: 'rgba(255,255,255,0.02)', border: '1px solid rgba(255,255,255,0.06)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, fontWeight: 600, color: 'var(--text-primary)' }}>
+                <span>{gpu?.cuda ? gpu.device_name : 'CPU only'}</span>
+                {gpu?.cuda && <span style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: 11, color: 'var(--text-secondary)' }}>
+                  {(gpu.free_mb / 1024).toFixed(1)} / {(gpu.total_mb / 1024).toFixed(1)} GiB free
+                </span>}
+              </div>
+              {gpu?.cuda ? (
+                <div style={{ marginTop: 8, height: 6, background: 'rgba(255,255,255,0.06)', borderRadius: 3, overflow: 'hidden' }} title={`${usedPct}% of VRAM in use`}>
+                  <div style={{ width: `${usedPct}%`, height: '100%', background: usedPct > 85 ? '#ff4f6a' : usedPct > 65 ? '#ffd740' : '#00e676' }} />
+                </div>
+              ) : (
+                <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
+                  {gpu?.torch ? `PyTorch ${gpu.torch} without CUDA: analysis runs on the CPU.` : 'PyTorch not found: neural models are unavailable.'}
+                </div>
+              )}
+            </div>
+            <StatusRow
+              title="Beat This! — beats & downbeats"
+              detail={!bt?.installed ? 'Not installed: using the librosa beat tracker'
+                : `${bt.weights_cached ? `Checkpoint '${bt.checkpoint}' cached` : `Checkpoint '${bt.checkpoint}' downloads (~77 MB) on first analysis`} · runs on ${bt.device.toUpperCase()} (${bt.device_reason}; needs ${bt.min_free_vram_mb} MiB)`}
+              state={!bt?.installed ? 'off' : bt.device === 'cuda' ? 'ok' : 'warn'}
+              badge={!bt?.installed ? 'Fallback' : bt.device === 'cuda' ? 'GPU' : 'CPU'}
+            />
+            <StatusRow
+              title="MERT-v1-330M — section features"
+              detail={!mert?.enabled ? `Off: spectral self-similarity segmentation is used. Opt in with AIDJ_ENABLE_MERT=1 (1.3 GB, ${mert?.license ?? 'non-commercial licence'})`
+                : !mert.weights_cached ? 'Enabled but not in the Hugging Face cache: spectral segmentation is used'
+                  : `Ready on ${mert.device.toUpperCase()} (${mert.device_reason}; needs ${mert.min_free_vram_mb} MiB) · ${mert.license}`}
+              state={mert?.enabled && mert.weights_cached ? (mert.device === 'cuda' ? 'ok' : 'warn') : 'off'}
+              badge={mert?.enabled && mert.weights_cached ? mert.device.toUpperCase() : 'Spectral'}
+            />
+            <div style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.6 }}>
+              Active: beats via <b>{st.active?.beats}</b>, sections via <b>{st.active?.structure}</b>.
+              Models only use the GPU when enough VRAM is free; out-of-memory errors retry on the CPU.
+            </div>
+          </div>
+        )}
+      </Card>
+    </section>
+  );
+};
+
 const ModelStatusSection: React.FC = () => {
   const [statuses, setStatuses] = useState<Record<string, string>>({});
   const [downloading, setDownloading] = useState(false);
@@ -87,7 +190,8 @@ const ModelStatusSection: React.FC = () => {
   useEffect(() => {
     refreshStatus();
 
-    const handler = (_: unknown, data: any) => {
+    // The preload strips the IPC event: listeners receive the payload only.
+    const handler = (data: any) => {
       if (data.done) {
         if (timeoutRef.current) clearTimeout(timeoutRef.current);
         setDownloading(false);
@@ -434,6 +538,7 @@ const SettingsView: React.FC = () => {
 
       {/* ── AI Models ── */}
       <ModelStatusSection />
+      <StructureEngineSection />
 
       {/* ── Security & SOC2 ── */}
       <section style={{ marginBottom: 36 }}>

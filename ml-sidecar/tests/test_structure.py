@@ -1,0 +1,219 @@
+"""Tests for beat tracking, VRAM guards and segmentation (no model downloads).
+
+Run: python -m pytest ml-sidecar/tests -q
+"""
+import os
+import sys
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import structure  # noqa: E402
+
+SR = structure.ANALYSIS_SR
+
+
+def synth(bpm=120.0, layout=(("soft", 16), ("loud", 16), ("soft", 8), ("loud", 16), ("soft", 8)), sr=SR, offset_beats=0):
+    """Click track whose bar-1 beats are accented, with sections of different timbre.
+
+    `offset_beats` starts the audio mid-bar so the downbeat is not the first beat.
+    Returns (signal, downbeat_times_s, section_start_bars).
+    """
+    beat = 60.0 / bpm
+    total_bars = sum(n for _, n in layout)
+    n = int((total_bars * 4 + 1) * beat * sr)
+    t = np.arange(n) / sr
+    y = np.zeros(n)
+    starts, bar = [], 0
+    for kind, bars in layout:
+        starts.append(bar)
+        a, b = int(bar * 4 * beat * sr), int((bar + bars) * 4 * beat * sr)
+        if kind == "loud":
+            y[a:b] += 0.25 * np.sign(np.sin(2 * np.pi * 110 * t[a:b])) * 0.5 + 0.15 * np.random.default_rng(0).standard_normal(b - a)
+        else:
+            y[a:b] += 0.12 * np.sin(2 * np.pi * 440 * t[a:b]) + 0.05 * np.sin(2 * np.pi * 660 * t[a:b])
+        bar += bars
+    for k in range(total_bars * 4):
+        a = int(k * beat * sr)
+        L = int(0.05 * sr)
+        if a + L > n:
+            break
+        env = np.exp(-np.arange(L) / (0.008 * sr))
+        accent = 1.0 if k % 4 == 0 else 0.45
+        # Downbeats get a kick (low thump); other beats a hi click.
+        if k % 4 == 0:
+            y[a:a + L] += accent * env * np.sin(2 * np.pi * 60 * np.arange(L) / sr)
+        y[a:a + L] += accent * 0.6 * env * np.sin(2 * np.pi * 2000 * np.arange(L) / sr)
+    downbeats = np.arange(total_bars) * 4 * beat
+    skip = int(offset_beats * beat * sr)
+    return (y[skip:] / np.max(np.abs(y))).astype(np.float32), downbeats[downbeats >= offset_beats * beat] - offset_beats * beat, starts
+
+
+# ─── device guard ───────────────────────────────────────────────────
+
+def test_pick_device_respects_free_vram_budget():
+    roomy = {"cuda": True, "free_mb": 6000, "total_mb": 8000}
+    tight = {"cuda": True, "free_mb": 900, "total_mb": 8000}
+    assert structure.pick_device(1200, roomy)[0] == "cuda"
+    dev, why = structure.pick_device(1200, tight)
+    assert dev == "cpu" and "low VRAM" in why
+    assert structure.pick_device(1200, {"cuda": False})[0] == "cpu"
+
+
+def test_oom_on_gpu_retries_on_cpu(monkeypatch):
+    calls = []
+
+    class Fake:
+        def __init__(self, device):
+            self.device = device
+
+        def __call__(self, y, sr):
+            calls.append(self.device)
+            if self.device == "cuda":
+                raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
+            beats = np.arange(0, 30, 0.5)
+            return beats, beats[::4]
+
+    monkeypatch.setattr(structure, "beat_this_status", lambda: {"installed": True})
+    monkeypatch.setattr(structure, "pick_device", lambda *_a, **_k: ("cuda", "test"))
+    monkeypatch.setattr(structure, "_beat_this_model", lambda device: Fake(device))
+    monkeypatch.delenv("AIDJ_DISABLE_BEAT_THIS", raising=False)
+    out = structure.track_beats(np.zeros(SR * 30, np.float32), SR)
+    assert calls == ["cuda", "cpu"]
+    assert out["backend"] == "beat_this" and out["device"] == "cpu"
+    assert any("out of memory" in n for n in out["notes"])
+    assert out["bpm"] == pytest.approx(120.0, abs=0.01)
+
+
+def test_status_reports_all_backends():
+    st = structure.models_status()
+    assert set(st) == {"gpu", "beat_this", "mert", "active"}
+    assert st["active"]["beats"] in ("beat_this", "librosa")
+    assert st["active"]["structure"] in ("mert", "spectral")
+    assert "non-commercial" in st["mert"]["license"]
+
+
+# ─── tempo / beats ──────────────────────────────────────────────────
+
+def test_bpm_from_beats_is_robust_to_a_missed_beat():
+    beats = np.arange(0, 60, 60 / 128.0)
+    beats = np.delete(beats, [10, 40])                    # two dropouts
+    assert structure.bpm_from_beats(beats) == pytest.approx(128.0, abs=0.05)
+    assert structure.bpm_from_beats(np.array([0.0, 0.5])) == 0.0
+
+
+@pytest.mark.parametrize("offset", [0, 1, 2, 3])
+def test_librosa_fallback_finds_tempo_and_downbeat_phase(monkeypatch, offset):
+    monkeypatch.setenv("AIDJ_DISABLE_BEAT_THIS", "1")
+    y, true_db, _ = synth(layout=(("loud", 24),), offset_beats=offset)
+    out = structure.track_beats(y, SR)
+    assert out["backend"] == "librosa"
+    assert out["bpm"] == pytest.approx(120.0, abs=1.0)
+    est = np.asarray(out["downbeats_ms"]) / 1000
+    # Each estimated downbeat lies within 70 ms of a true downbeat.
+    err = np.min(np.abs(est[:, None] - true_db[None, :]), axis=1)
+    assert np.median(err) < 0.07
+
+
+# ─── segmentation ───────────────────────────────────────────────────
+
+def test_bar_edges_extend_to_track_start_and_end():
+    db = np.array([2.0, 4.0, 6.0, 8.0])
+    edges = structure.bar_edges(db, db, duration_s=13.0)
+    assert edges[0] == pytest.approx(0.0)
+    assert edges[-1] == pytest.approx(12.0)
+
+
+def test_pick_boundaries_snaps_to_phrases_and_keeps_min_gap():
+    nov = np.zeros(64)
+    nov[[15, 17, 33, 47]] = [1.0, 0.9, 0.8, 0.7]
+    b = structure.pick_boundaries(nov)
+    assert b == [16, 32, 48]
+
+
+def test_detect_sections_finds_the_synthetic_layout(monkeypatch):
+    monkeypatch.setenv("AIDJ_DISABLE_BEAT_THIS", "1")
+    layout = (("soft", 16), ("loud", 16), ("soft", 8), ("loud", 16), ("soft", 8))
+    y, true_db, starts = synth(layout=layout)
+    beats_ms = (np.arange(len(true_db) * 4) * 0.5 * 1000).tolist()
+    downbeats_ms = (true_db * 1000).tolist()
+    out = structure.detect_sections(y, SR, beats_ms, downbeats_ms)
+    found = [s["start_bar"] for s in out["sections"]]
+    assert found[0] == 0
+    for expected in starts[1:]:
+        assert min(abs(f - expected) for f in found) <= 1, (found, starts)
+    loud = [s for s in out["sections"] if s["energy"] > 0.6]
+    soft = [s for s in out["sections"] if s["energy"] < 0.6]
+    assert loud and soft
+    # The two loud sections repeat, so they share a cluster id.
+    assert len({s["cluster"] for s in loud}) == 1
+    assert out["backend"] == "spectral"
+
+
+def test_analyze_file_end_to_end(tmp_path, monkeypatch):
+    sf = pytest.importorskip("soundfile")
+    monkeypatch.setenv("AIDJ_DISABLE_BEAT_THIS", "1")
+    y, _, _ = synth()
+    p = tmp_path / "synth.wav"
+    sf.write(str(p), y, SR)
+    stages = []
+    out = structure.analyze_file(str(p), lambda s, pct: stages.append((s, pct)))
+    assert out["bpm"] == pytest.approx(120.0, abs=1.0)
+    assert len(out["sections"]) >= 4
+    assert stages[-1] == ("done", 100)
+    pcts = [p for _, p in stages]
+    assert pcts == sorted(pcts)
+
+
+def test_job_api_reports_errors(tmp_path):
+    job = structure.start_job(str(tmp_path / "missing.wav"))
+    import time
+    for _ in range(100):
+        j = structure.get_job(job)
+        if j["status"] in ("done", "error"):
+            break
+        time.sleep(0.05)
+    assert j["status"] == "error" and j["error"]
+
+
+def test_bpm_from_frame_quantised_beats():
+    # Beat This! emits beats on a 50 fps grid: 128 BPM → gaps alternate 460/480 ms.
+    true = np.arange(0, 90, 60 / 128.0)
+    quantised = np.round(true * 50) / 50
+    assert structure.bpm_from_beats(quantised) == pytest.approx(128.0, abs=0.05)
+
+
+@pytest.mark.parametrize("bpm", [85.0, 92.5, 128.0, 140.0])
+def test_librosa_fallback_tempo_range(monkeypatch, bpm):
+    monkeypatch.setenv("AIDJ_DISABLE_BEAT_THIS", "1")
+    y, _, _ = synth(bpm=bpm, layout=(("loud", 24),))
+    assert structure.track_beats(y, SR)["bpm"] == pytest.approx(bpm, abs=1.0)
+
+
+def test_regularize_downbeats_follows_the_majority_phase():
+    beats = np.arange(64) * 0.5
+    noisy = np.concatenate([beats[2::4], [beats[5], beats[11]]])   # phase 2 plus junk
+    grid = structure.regularize_downbeats(beats, noisy)
+    assert np.allclose(grid, beats[2::4])
+    assert np.allclose(structure.regularize_downbeats(beats, []), beats[0::4])
+
+
+def test_smooth_beat_grid_removes_frame_quantisation():
+    true_beats = 0.137 + np.arange(200) * 60 / 128.0
+    quantised = np.round(true_beats * 50) / 50            # Beat This! 20 ms grid
+    smoothed = structure.smooth_beat_grid(quantised)
+    assert np.max(np.abs(quantised - true_beats)) > 0.009
+    assert np.max(np.abs(smoothed - true_beats)) < 0.003
+    assert structure.bpm_from_beats(smoothed) == pytest.approx(128.0, abs=0.01)
+
+
+def test_smooth_beat_grid_leaves_tempo_changes_and_gaps_alone():
+    # Tempo jumps 120 → 140 at beat 50: beats near the change must not be dragged.
+    a = np.arange(50) * 0.5
+    b = a[-1] + 0.5 + np.arange(50) * 60 / 140
+    beats = np.concatenate([a, b])
+    out = structure.smooth_beat_grid(beats)
+    assert np.max(np.abs(out - beats)) < 1e-9
+    gappy = np.delete(np.arange(60) * 0.5, 30)              # a missed beat
+    assert np.allclose(structure.smooth_beat_grid(gappy)[25:35], gappy[25:35])

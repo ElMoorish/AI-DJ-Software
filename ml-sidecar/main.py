@@ -18,6 +18,7 @@ from mood import classify_mood, is_model_loaded as mood_loaded
 from embeddings import generate_embedding, is_model_loaded as embed_loaded
 from fingerprint import generate_fingerprint
 from stems import separate_stems_async, get_job_status, cleanup_old_jobs
+import structure
 
 # ─── API Key Auth ────────────────────────────────────────────────
 
@@ -149,6 +150,39 @@ async def analyze_track(
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Analysis error: {str(e)}")
+
+
+def _validate_audio_path(raw: str) -> str:
+    """Absolute, existing, no traversal in the directory part (filenames may contain '..')."""
+    file_path = os.path.normpath(raw)
+    if not os.path.isabs(file_path):
+        raise HTTPException(status_code=400, detail="file_path must be absolute")
+    if ".." in file_path.replace(os.path.basename(file_path), ""):
+        raise HTTPException(status_code=400, detail="Path traversal not allowed")
+    if not os.path.isfile(file_path):
+        raise HTTPException(status_code=404, detail="File not found")
+    return file_path
+
+
+@app.get("/models/status")
+def models_status(_: str = Security(require_api_key)):
+    """Beat / structure model readiness, device choice and free VRAM."""
+    return structure.models_status()
+
+
+@app.post("/structure")
+def start_structure(req: AnalyzeRequest, _: str = Security(require_api_key)):
+    """Starts beat/downbeat + section analysis in the background. Poll /structure/{job_id}."""
+    file_path = _validate_audio_path(req.file_path)
+    return {"job_id": structure.start_job(file_path), "status": "queued"}
+
+
+@app.get("/structure/{job_id}")
+def get_structure(job_id: str, _: str = Security(require_api_key)):
+    job = structure.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return job
 
 
 @app.post("/stems")

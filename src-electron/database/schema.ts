@@ -155,6 +155,32 @@ CREATE TABLE IF NOT EXISTS smart_folders (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
+-- Beat grid + section analysis (Beat This! / librosa, spectral or MERT segmentation).
+-- Kept apart from audio_features, which the main analysis rewrites with INSERT OR REPLACE.
+CREATE TABLE IF NOT EXISTS track_structure (
+    track_id TEXT PRIMARY KEY REFERENCES tracks(track_id) ON DELETE CASCADE,
+    bpm REAL,
+    duration_ms REAL,
+    beats_json TEXT NOT NULL DEFAULT '[]',
+    downbeats_json TEXT NOT NULL DEFAULT '[]',
+    sections_json TEXT NOT NULL DEFAULT '[]',
+    backend_json TEXT,
+    analyzed_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 8 hot-cue pads per track. source='user' rows are never overwritten by AI generation.
+CREATE TABLE IF NOT EXISTS hot_cues (
+    track_id TEXT NOT NULL REFERENCES tracks(track_id) ON DELETE CASCADE,
+    slot INTEGER NOT NULL CHECK (slot BETWEEN 0 AND 7),
+    position_ms REAL NOT NULL CHECK (position_ms >= 0),
+    label TEXT NOT NULL,
+    color TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('ai', 'user')),
+    basis TEXT NOT NULL DEFAULT 'structure',
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (track_id, slot)
+);
+
 -- Cover art URL cached from MusicBrainz
 -- NOTE: these are run separately via runMigrations() with duplicate-column error suppression
 `;

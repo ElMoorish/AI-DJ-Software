@@ -17,6 +17,8 @@ import { renderMix, RenderFormat, RenderQuality } from './audio/render';
 import { writeTags } from './database/tagger';
 import { SmartFolderRepository, SmartFolderRule } from './database/smartfolders';
 import { enrichTrack } from './database/musicbrainz';
+import { HotCueRepository } from './database/hotcues';
+import { StructureAnalyzer } from './database/structureAnalysis';
 import * as fs from 'fs';
 import * as crypto from 'crypto';
 
@@ -31,6 +33,8 @@ let mixer: Mixer;
 /** Upper bound for `audio:read-track` (1 GiB, a ~100 min 24-bit/96 kHz WAV). */
 const AUDIO_READ_MAX_BYTES = 1024 * 1024 * 1024;
 let sequencer: PlaylistSequencer;
+let hotCues: HotCueRepository;
+let structureAnalyzer: StructureAnalyzer;
 let devices: DeviceManager;
 let mlApiKey: string;
 let sidecarProcess: ChildProcess | null = null;
@@ -85,6 +89,8 @@ async function initBackend() {
   mixer = new Mixer();
   sequencer = new PlaylistSequencer(db, vectors);
   devices = new DeviceManager();
+  hotCues = new HotCueRepository(db);
+  structureAnalyzer = new StructureAnalyzer(db, hotCues, mlApiKey);
   console.log('[AI DJ] All systems initialized.');
 
   // Actively poll the ML sidecar until models are fully loaded into VRAM
@@ -96,6 +102,8 @@ async function initBackend() {
       await (db as any).run('UPDATE tracks SET is_analyzed = 0 WHERE is_analyzed = -1');
       console.log('[AI DJ] Resuming pending background analysis...');
       await analysis.runAnalysisQueue(4);
+      console.log('[AI DJ] Beat/structure analysis for tracks that need it...');
+      await structureAnalyzer.runQueue();
     } catch (e) {
       console.error('[AI DJ] Startup analysis queue error:', e);
     }
@@ -118,9 +126,9 @@ function registerIpcHandlers(win: BrowserWindow) {
 
       // 4. Queue deep audio analysis for the newly added tracks
       setTimeout(() => {
-        analysis.runAnalysisQueue(4).catch((e: Error) =>
-          console.error('[AI DJ] Analysis queue error:', e.message)
-        );
+        analysis.runAnalysisQueue(4)
+          .then(() => structureAnalyzer.runQueue())
+          .catch((e: Error) => console.error('[AI DJ] Analysis queue error:', e.message));
       }, 2000);
     }).catch((err) => {
       console.error('[AI DJ] Scan failed:', err);
@@ -154,8 +162,46 @@ function registerIpcHandlers(win: BrowserWindow) {
   ipcMain.handle('library:analyze-track', async (_event, trackId: string) => {
     await analysis.analyzeTrack(trackId);
     win.webContents.send('library:analysis-complete', { trackId });
+    void structureAnalyzer.analyze(trackId);
     return { success: true };
   });
+
+  // ────────────── HOT CUES / STRUCTURE ──────────────
+
+  structureAnalyzer.onProgress = (p) => {
+    if (win.isDestroyed()) return;
+    win.webContents.send('cues:progress', p);
+    if (p.status === 'done') win.webContents.send('cues:updated', { trackId: p.trackId });
+  };
+
+  const cueSnapshot = async (trackId: string) => ({
+    cues: await hotCues.getCues(trackId),
+    structure: await hotCues.getStructure(trackId),
+    progress: structureAnalyzer.isRunning(trackId) ? structureAnalyzer.progressOf(trackId) : null,
+  });
+
+  ipcMain.handle('cues:get', async (_event, trackId: string) => cueSnapshot(String(trackId)));
+
+  ipcMain.handle('cues:set', async (_event, { trackId, slot, positionMs, label }: { trackId: string; slot: number; positionMs: number; label?: string }) => {
+    await hotCues.setCue(String(trackId), Number(slot), Number(positionMs), typeof label === 'string' ? label.slice(0, 32) : undefined);
+    return cueSnapshot(String(trackId));
+  });
+
+  ipcMain.handle('cues:delete', async (_event, { trackId, slot }: { trackId: string; slot: number }) => {
+    await hotCues.deleteCue(String(trackId), Number(slot));
+    return cueSnapshot(String(trackId));
+  });
+
+  /** Starts beat/section analysis; progress arrives on 'cues:progress'. */
+  ipcMain.handle('cues:analyze', async (_event, { trackId, resetUserCues }: { trackId: string; resetUserCues?: boolean }) => {
+    const id = String(trackId);
+    if (!(await trackRepo.getTrack(id))) throw new Error(`Track not found: ${id}`);
+    if (resetUserCues) await hotCues.resetToAi(id);
+    void structureAnalyzer.analyze(id);
+    return { started: true };
+  });
+
+  ipcMain.handle('models:structure-status', async () => structureAnalyzer.modelStatus());
 
   // ────────────── WAVEFORM ──────────────
 

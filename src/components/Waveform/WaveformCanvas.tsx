@@ -117,7 +117,7 @@ const WaveformCanvas: React.FC<WaveformProps> = ({
         const x = (cp.position_ms - offsetMs) * pxPerMs;
         if (x < 0 || x > w) continue;
 
-        const color = CUE_COLORS[cp.type] ?? CUE_COLORS.user;
+        const color = cp.color ?? CUE_COLORS[cp.type] ?? CUE_COLORS.user;
         ctx.strokeStyle = color;
         ctx.lineWidth = 1.5;
         ctx.setLineDash([4, 3]);

@@ -1,0 +1,259 @@
+/**
+ * Hot cues: the 8-pad layout, AI generation from beat/structure analysis,
+ * and beat-grid quantisation.
+ *
+ * Pure functions with no DOM or Electron dependencies: shared by the renderer
+ * (pads, waveform) and the main process (generation after analysis).
+ */
+
+export const HOT_CUE_SLOTS = 8;
+
+/** Fixed pad layout: slot index → label. */
+export const HOT_CUE_LABELS = ['INTRO', 'BEAT', 'CORO 1', 'CORO 2', 'CORO 3', 'BREAK', 'RE-BEAT', 'OUTRO'] as const;
+export type HotCueLabel = typeof HOT_CUE_LABELS[number];
+
+/** Pad colours (also written to Serato/Rekordbox exports in stage 4). */
+export const HOT_CUE_COLORS: Record<HotCueLabel, string> = {
+  'INTRO': '#22d3ee',
+  'BEAT': '#22c55e',
+  'CORO 1': '#f97316',
+  'CORO 2': '#fb923c',
+  'CORO 3': '#fdba74',
+  'BREAK': '#a855f7',
+  'RE-BEAT': '#eab308',
+  'OUTRO': '#ef4444',
+};
+
+export type HotCueSource = 'ai' | 'user';
+/** Where an AI cue came from: detected sections, or a phrase grid when the track has no clear structure. */
+export type HotCueBasis = 'structure' | 'phrase-grid' | 'manual';
+
+export interface HotCue {
+  slot: number;
+  position_ms: number;
+  label: string;
+  color: string;
+  source: HotCueSource;
+  basis: HotCueBasis;
+}
+
+export interface StructureSection {
+  index: number;
+  start_ms: number;
+  end_ms: number;
+  start_bar: number;
+  bars: number;
+  /** 0–1, relative to the track's loud sections. */
+  energy: number;
+  novelty: number;
+  /** Sections with the same id sound alike (repeats). */
+  cluster: number;
+}
+
+export interface StructureAnalysis {
+  duration_ms: number;
+  bpm: number;
+  beats_ms: number[];
+  downbeats_ms: number[];
+  sections: StructureSection[];
+  bar_count?: number;
+  backend?: { beats: string; beats_device?: string; structure: string };
+  notes?: string[];
+}
+
+export type HotCueSet = (HotCue | null)[];
+
+export function emptyCueSet(): HotCueSet {
+  return Array.from({ length: HOT_CUE_SLOTS }, () => null);
+}
+
+// ─── Quantisation ────────────────────────────────────────────────────
+
+/** Index of the grid point nearest to `ms` (grid sorted ascending), or -1. */
+export function nearestIndex(grid: readonly number[], ms: number): number {
+  if (grid.length === 0) return -1;
+  let lo = 0, hi = grid.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (grid[mid] < ms) lo = mid + 1; else hi = mid;
+  }
+  if (lo > 0 && Math.abs(grid[lo - 1] - ms) <= Math.abs(grid[lo] - ms)) return lo - 1;
+  return lo;
+}
+
+/** Snaps to the nearest grid point; returns `ms` unchanged when the grid is empty. */
+export function snapToGrid(grid: readonly number[], ms: number): number {
+  const i = nearestIndex(grid, ms);
+  return i < 0 ? ms : grid[i];
+}
+
+/**
+ * Quantises a manual cue: to the nearest beat by default, or exactly `ms`
+ * when `free` (Alt held). Without a beat grid, falls back to the BPM grid
+ * anchored at the first downbeat, then to the raw position.
+ */
+export function quantizeCue(ms: number, a: Pick<StructureAnalysis, 'beats_ms' | 'downbeats_ms' | 'bpm'> | null, free = false): number {
+  if (free || !a) return Math.max(0, ms);
+  if (a.beats_ms.length) return snapToGrid(a.beats_ms, ms);
+  if (a.bpm > 0) {
+    const beat = 60000 / a.bpm;
+    const origin = a.downbeats_ms[0] ?? 0;
+    return Math.max(0, origin + Math.round((ms - origin) / beat) * beat);
+  }
+  return Math.max(0, ms);
+}
+
+// ─── Generation ──────────────────────────────────────────────────────
+
+const slotOf = (label: HotCueLabel) => HOT_CUE_LABELS.indexOf(label);
+
+function makeCue(label: HotCueLabel, position_ms: number, basis: HotCueBasis): HotCue {
+  return { slot: slotOf(label), position_ms, label, color: HOT_CUE_COLORS[label], source: 'ai', basis };
+}
+
+/** Median bar length (ms) from the downbeats, else from the BPM (4/4); 0 if unknown. */
+export function barLength(a: StructureAnalysis): number {
+  const db = a.downbeats_ms.filter(t => t >= 0 && t < a.duration_ms);
+  if (db.length >= 2) {
+    const gaps = db.slice(1).map((t, i) => t - db[i]).sort((x, y) => x - y);
+    return gaps[gaps.length >> 1];
+  }
+  return a.bpm > 0 ? 4 * 60000 / a.bpm : 0;
+}
+
+/** Bar start times covering the whole track (downbeats extended by the median bar). */
+export function barGrid(a: StructureAnalysis): number[] {
+  const db = a.downbeats_ms.filter(t => t >= 0 && t < a.duration_ms);
+  const bar = barLength(a);
+  if (!(bar > 0)) return db.length ? db : [0];
+  const first = db.length ? db[0] : 0;
+  const out: number[] = [];
+  for (let t = first - bar * Math.floor(first / bar); t < first - 1e-6; t += bar) out.push(t);
+  out.push(...(db.length ? db : [first]));
+  for (let t = out[out.length - 1] + bar; t < a.duration_ms; t += bar) out.push(t);
+  return out;
+}
+
+/**
+ * Generates the 8 AI hot cues, each snapped to a downbeat.
+ *
+ * With detected structure (≥ 3 sections):
+ *  - INTRO   first downbeat
+ *  - BEAT    first section after the intro where the energy rises (the groove starts)
+ *  - CORO 1–3  up to three high-energy sections (chorus / drop), in time order
+ *  - BREAK   quietest section after CORO 1, before the final section
+ *  - RE-BEAT the section after BREAK, if it brings the energy back
+ *  - OUTRO   last section (or 16 bars before the end when the track ends loud)
+ *
+ * Without usable structure, cues fall on a 16-bar phrase grid (basis 'phrase-grid').
+ * Labels that the track does not support stay empty rather than being invented.
+ */
+export function generateHotCues(a: StructureAnalysis): HotCueSet {
+  const cues = emptyCueSet();
+  const bars = barGrid(a);
+  const snap = (ms: number) => snapToGrid(bars, ms);
+  const put = (label: HotCueLabel, ms: number, basis: HotCueBasis) => {
+    const pos = snap(ms);
+    if (pos < 0 || pos >= a.duration_ms) return;
+    // No two pads on one downbeat, except RE-BEAT, which legitimately lands on
+    // the next CORO when a break drops straight back into the chorus.
+    const clash = cues.some(c => c && Math.abs(c.position_ms - pos) < 1 && !(label === 'RE-BEAT' && c.label.startsWith('CORO')));
+    if (clash) return;
+    cues[slotOf(label)] = makeCue(label, pos, basis);
+  };
+
+  const secs = [...a.sections].sort((x, y) => x.start_ms - y.start_ms);
+  put('INTRO', bars[0] ?? 0, secs.length >= 3 ? 'structure' : 'phrase-grid');
+
+  if (secs.length < 3) {
+    phraseGridCues(a, bars, barLength(a), put);
+    return cues;
+  }
+
+  const maxE = Math.max(...secs.map(s => s.energy), 1e-6);
+  const hiThr = 0.75 * maxE;
+  const intro = secs[0];
+  const last = secs[secs.length - 1];
+
+  // BEAT: first later section whose energy clearly rises above the intro.
+  const beat = secs.slice(1).find(s => s.energy >= intro.energy + 0.12 * maxE || s.energy >= hiThr);
+  if (beat) put('BEAT', beat.start_ms, 'structure');
+
+  // CORO 1–3: loud sections, excluding the intro (and the BEAT section when
+  // there are enough other loud sections to fill the chorus pads).
+  let loud = secs.filter(s => s !== intro && s.energy >= hiThr);
+  if (beat && loud.length > 1) loud = loud.filter(s => s !== beat);
+  // Prefer sections that repeat (same cluster) when there are more than three.
+  if (loud.length > 3) {
+    const count = new Map<number, number>();
+    loud.forEach(s => count.set(s.cluster, (count.get(s.cluster) ?? 0) + 1));
+    loud = [...loud].sort((x, y) => (count.get(y.cluster)! - count.get(x.cluster)!) || (y.energy - x.energy)).slice(0, 3)
+      .sort((x, y) => x.start_ms - y.start_ms);
+  }
+  const coros: HotCueLabel[] = ['CORO 1', 'CORO 2', 'CORO 3'];
+  loud.slice(0, 3).forEach((s, i) => put(coros[i], s.start_ms, 'structure'));
+
+  // BREAK: quietest section after CORO 1 and before the final section.
+  const c1 = cues[slotOf('CORO 1')];
+  const breakCandidates = secs.filter(s => s !== last && s.energy < hiThr && (!c1 || s.start_ms > c1.position_ms));
+  const brk = breakCandidates.sort((x, y) => x.energy - y.energy)[0];
+  if (brk) {
+    put('BREAK', brk.start_ms, 'structure');
+    const next = secs[secs.indexOf(brk) + 1];
+    if (next && next.energy > brk.energy) put('RE-BEAT', next.start_ms, 'structure');
+  }
+
+  // OUTRO: the last section if it winds down, else 16 bars before the end.
+  if (last !== intro && last.energy < hiThr) put('OUTRO', last.start_ms, 'structure');
+  else put('OUTRO', Math.max(0, a.duration_ms - 16 * barLength(a)), 'structure');
+
+  return cues;
+}
+
+/** Chronological order of the pads in a typical track (used by the phrase grid). */
+const CHRONO_MIDDLE: HotCueLabel[] = ['BEAT', 'CORO 1', 'CORO 2', 'BREAK', 'RE-BEAT', 'CORO 3'];
+
+/**
+ * Cues for tracks without detectable sections: OUTRO 16 bars before the end,
+ * and the six middle pads spread evenly over the largest phrase grid (16, 8
+ * or 4 bars) that still gives each its own bar line.
+ */
+function phraseGridCues(
+  a: StructureAnalysis, bars: number[], barLen: number,
+  put: (l: HotCueLabel, ms: number, b: HotCueBasis) => void,
+) {
+  if (!(barLen > 0) || bars.length < 2) return;
+  const fullBars = Math.floor((a.duration_ms - bars[0]) / barLen);
+  if (fullBars < 8) return;
+  const outroBar = fullBars >= 32 ? fullBars - 16 : fullBars - Math.max(1, fullBars >> 2);
+  put('OUTRO', bars[0] + outroBar * barLen, 'phrase-grid');
+  for (const phrase of [16, 8, 4, 2, 1]) {
+    const starts: number[] = [];
+    for (let b = phrase; b < outroBar; b += phrase) starts.push(b);
+    if (starts.length < CHRONO_MIDDLE.length && phrase > 1) continue;
+    const n = Math.min(CHRONO_MIDDLE.length, starts.length);
+    for (let i = 0; i < n; i++) {
+      const idx = n === 1 ? 0 : Math.round(i * (starts.length - 1) / (n - 1));
+      put(CHRONO_MIDDLE[i], bars[0] + starts[idx] * barLen, 'phrase-grid');
+    }
+    return;
+  }
+}
+
+/** Overlays user cues on AI cues: a user cue always owns its slot. */
+export function mergeCues(ai: HotCueSet, user: HotCueSet): HotCueSet {
+  return Array.from({ length: HOT_CUE_SLOTS }, (_, i) => user[i] ?? ai[i] ?? null);
+}
+
+/** A manual cue for `slot`, keeping the pad's label and colour. */
+export function makeUserCue(slot: number, position_ms: number, label?: string): HotCue {
+  const def = HOT_CUE_LABELS[slot] ?? 'INTRO';
+  return {
+    slot,
+    position_ms: Math.max(0, position_ms),
+    label: label ?? def,
+    color: HOT_CUE_COLORS[def],
+    source: 'user',
+    basis: 'manual',
+  };
+}

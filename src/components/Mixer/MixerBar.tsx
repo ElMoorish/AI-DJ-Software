@@ -1,10 +1,12 @@
-import React, { useState, useEffect, useRef, useCallback, memo } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo, memo } from 'react';
 import { useStore } from '../../store';
 import { WaveformData } from '../../types';
 import WaveformCanvas from '../Waveform/WaveformCanvas';
 import RenderModal from './RenderModal';
 import { DeckId, getAudioEngine } from '../../audio/webAudioEngine';
 import { useDeckFrame, useDeckState, useDeckValue, useMasterState } from '../../audio/useAudioEngine';
+import { useHotCues } from '../../audio/useHotCues';
+import { HOT_CUE_COLORS, HOT_CUE_LABELS, HotCueLabel } from '../../audio/cues';
 
 const ipc = (window as any).electron;
 
@@ -191,6 +193,83 @@ const DeckClock = memo<DeckClockProps>(({ deck, accentColor, altColor, isPlaying
   );
 });
 
+/* ── Hot cue pads ─────────────────────────────────────────────── */
+type HotCueApi = ReturnType<typeof useHotCues>;
+
+const STAGE_TEXT: Record<string, string> = {
+  queued: 'Queued', loading: 'Decoding', beats: 'Beats & downbeats', structure: 'Sections', saving: 'Saving', error: 'Failed',
+};
+
+const HotCuePads = memo<{ api: HotCueApi; ready: boolean; accentColor: string }>(({ api, ready, accentColor }) => {
+  const { cues, structure, progress, error, trigger, remove, analyze } = api;
+  const running = progress?.status === 'running';
+  const backend = structure?.backend;
+  const tip = structure
+    ? `AI cues: beats ${backend?.beats ?? '?'}${backend?.beats_device ? ` (${backend.beats_device})` : ''}, sections ${backend?.structure ?? '?'} · ${structure.bpm.toFixed(2)} BPM
+Click: re-analyse (keeps your cues) · Shift+click: re-analyse and reset all pads`
+    : 'Analyse beats and sections to generate the 8 AI hot cues';
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+      <div style={{ display: 'flex', gap: 3, alignItems: 'stretch', height: 22 }}>
+        <button
+          title={tip}
+          disabled={!ready || running}
+          onClick={e => void analyze(e.shiftKey)}
+          style={{
+            width: 26, flexShrink: 0, borderRadius: 4, fontSize: 9, fontWeight: 800, letterSpacing: '0.04em',
+            background: structure ? `${accentColor}22` : 'rgba(255,255,255,0.05)',
+            border: `1px solid ${structure ? `${accentColor}55` : 'rgba(255,255,255,0.1)'}`,
+            color: structure ? accentColor : 'var(--text-muted)', cursor: ready && !running ? 'pointer' : 'default',
+          }}
+        >AI</button>
+        {HOT_CUE_LABELS.map((label, slot) => {
+          const cue = cues[slot];
+          const color = cue?.color ?? HOT_CUE_COLORS[label as HotCueLabel];
+          return (
+            <button
+              key={slot}
+              disabled={!ready}
+              title={cue
+                ? `${cue.label} · ${(cue.position_ms / 1000).toFixed(2)} s · ${cue.source === 'user' ? 'manual' : cue.basis === 'phrase-grid' ? 'AI (phrase grid)' : 'AI'}
+Click: jump · Shift+click or right-click: delete`
+                : `${label} (empty)
+Click: set at playhead, snapped to the beat · Alt+click: exact position`}
+              onClick={e => { if (e.shiftKey && cue) void remove(slot); else void trigger(slot, { free: e.altKey }); }}
+              onContextMenu={e => { e.preventDefault(); if (cue) void remove(slot); }}
+              style={{
+                flex: 1, minWidth: 0, borderRadius: 4, padding: '0 2px',
+                fontSize: 8.5, fontWeight: 800, letterSpacing: '0.02em', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
+                cursor: ready ? 'pointer' : 'default',
+                background: cue ? `${color}30` : 'transparent',
+                border: cue ? `1px solid ${color}90` : '1px dashed rgba(255,255,255,0.12)',
+                borderBottom: cue && cue.source === 'user' ? `2px solid ${color}` : undefined,
+                color: cue ? color : 'var(--text-muted)',
+                opacity: cue && cue.basis === 'phrase-grid' ? 0.75 : 1,
+              }}
+            >{cue ? cue.label : label}</button>
+          );
+        })}
+      </div>
+      {(running || error) && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 9, color: error ? '#ff4f6a' : 'var(--text-muted)' }}>
+          {running ? (
+            <>
+              <span style={{ flexShrink: 0 }}>{STAGE_TEXT[progress!.stage] ?? progress!.stage}…</span>
+              <div style={{ flex: 1, height: 3, background: 'rgba(255,255,255,0.06)', borderRadius: 2, overflow: 'hidden' }}>
+                <div style={{ width: `${Math.max(3, progress!.percent)}%`, height: '100%', background: accentColor, transition: 'width 0.3s ease' }} />
+              </div>
+              <span style={{ fontFamily: 'JetBrains Mono, monospace' }}>{Math.round(progress!.percent)}%</span>
+            </>
+          ) : (
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={error!}>Analysis failed: {error}</span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
+
 /* ── Deck Panel ───────────────────────────────────────────────── */
 const smallBtn: React.CSSProperties = {
   width: 26, height: 28,
@@ -206,6 +285,7 @@ const DeckPanel = memo<{ deck: DeckId; containerWidth: number }>(({ deck, contai
   const engine = getAudioEngine();
   const state = useDeckState(deck);
   const [waveform, setWaveform] = useState<WaveformData | null>(null);
+  const hotCues = useHotCues(deck);
 
   const isA = deck === 'A';
   const accentColor = isA ? '#7c6dff' : '#00d4ff';
@@ -236,11 +316,19 @@ const DeckPanel = memo<{ deck: DeckId; containerWidth: number }>(({ deck, contai
   const onEqMid = useCallback((db: number) => engine.setEq(deck, 'mid', db), [engine, deck]);
   const onEqHigh = useCallback((db: number) => engine.setEq(deck, 'high', db), [engine, deck]);
   const nudge = (rate: number) => engine.setPlaybackRate(deck, rate);
+
+  // Hot cues drawn on the waveform, coloured like their pads.
+  const waveformWithCues = useMemo<WaveformData | null>(() => {
+    if (!waveform) return null;
+    const cuePoints = hotCues.cues.flatMap(c => c ? [{ type: 'user' as const, position_ms: c.position_ms, label: c.label, color: c.color }] : []);
+    return { ...waveform, cue_points: cuePoints };
+  }, [waveform, hotCues.cues]);
+  const gridBpm = hotCues.structure?.bpm || state.bpm;
   const release = () => { if (state.playback_rate !== 1) nudge(1); };
 
   return (
     <div style={{
-      flex: 1, display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0,
+      flex: 1, display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0,
       background: 'rgba(255,255,255,0.018)', borderRadius: 12,
       border: `1px solid ${hasTrack ? `${accentColor}30` : 'rgba(255,255,255,0.05)'}`,
       padding: '10px 12px', position: 'relative', overflow: 'hidden',
@@ -288,14 +376,14 @@ const DeckPanel = memo<{ deck: DeckId; containerWidth: number }>(({ deck, contai
 
       {/* Waveform */}
       <div className="waveform-container" style={{ height: 64, flexShrink: 0 }}>
-        {waveform && ready ? (
+        {waveformWithCues && ready ? (
           <WaveformCanvas
-            data={waveform}
+            data={waveformWithCues}
             width={containerWidth}
             height={64}
             playheadMs={0}
             getPlayheadMs={getPlayhead}
-            bpm={state.bpm}
+            bpm={gridBpm}
             onSeek={onSeek}
             label={deck}
           />
@@ -315,6 +403,8 @@ const DeckPanel = memo<{ deck: DeckId; containerWidth: number }>(({ deck, contai
       </div>
 
       <DeckClock deck={deck} accentColor={accentColor} altColor={altColor} isPlaying={state.is_playing} />
+
+      <HotCuePads api={hotCues} ready={ready} accentColor={accentColor} />
 
       {/* Controls row */}
       <div style={{ display: 'flex', alignItems: 'center', gap: compact ? 4 : 6, flexDirection: isA ? 'row' : 'row-reverse' }}>
@@ -371,9 +461,9 @@ const DeckPanel = memo<{ deck: DeckId; containerWidth: number }>(({ deck, contai
         >↺ LOOP</button>
 
         <div style={{ display: 'flex', gap: compact ? 4 : 8, marginLeft: isA ? 'auto' : 0, marginRight: isA ? 0 : 'auto', alignItems: 'center' }}>
-          <Knob value={state.eq_low} label="Low" color={accentColor} size={knobSize} compact={compact} onChange={onEqLow} />
-          <Knob value={state.eq_mid} label="Mid" color={accentColor} size={knobSize} compact={compact} onChange={onEqMid} />
-          <Knob value={state.eq_high} label="Hi" color={accentColor} size={knobSize} compact={compact} onChange={onEqHigh} />
+          <Knob value={state.eq_low} label="Low" color={accentColor} size={knobSize} compact onChange={onEqLow} />
+          <Knob value={state.eq_mid} label="Mid" color={accentColor} size={knobSize} compact onChange={onEqMid} />
+          <Knob value={state.eq_high} label="Hi" color={accentColor} size={knobSize} compact onChange={onEqHigh} />
           {/* Channel fader */}
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 }}>
             <input

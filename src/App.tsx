@@ -158,7 +158,7 @@ const App: React.FC = () => {
 
       {/* ── Mixer bar — fixed bottom ── */}
       <footer style={{
-        height: 260,
+        height: 292, // room for the 8 hot-cue pads per deck
         background: 'var(--bg-surface)',
         borderTop: '1px solid var(--border)',
         flexShrink: 0,

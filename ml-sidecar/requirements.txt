@@ -14,3 +14,13 @@ numpy==1.26.4
 scipy==1.13.0
 pydantic==2.7.3
 python-multipart==0.0.9
+# Beat / downbeat tracking (stage 2). Beat This! is not on PyPI; install without
+# deps so pip never replaces the CUDA build of torch:
+#   pip install --no-deps https://github.com/CPJKU/beat_this/archive/main.zip
+# Its 'final0' checkpoint (~77 MB) downloads on first use into the torch hub cache.
+rotary-embedding-torch
+einops
+soxr
+tqdm
+# Optional: MERT-v1-330M section features (AIDJ_ENABLE_MERT=1, local HF cache only,
+# CC BY-NC 4.0 non-commercial licence, needs trust_remote_code).

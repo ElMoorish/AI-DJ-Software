@@ -1,0 +1,602 @@
+"""
+Beat / downbeat tracking and musical-structure segmentation.
+
+Backends, in order of preference:
+
+* Beats:     Beat This! (CPJKU, GPU when VRAM allows, else CPU)
+             → librosa beat tracker + accent-based downbeat phase (always available)
+* Sections:  MERT-v1-330M bar embeddings (opt-in, see below)
+             → spectral bar features (MFCC + chroma + RMS), always available
+
+Both section backends share the same segmentation: a bar-synchronous
+self-similarity matrix, Foote checkerboard novelty, phrase-aware peak picking.
+
+VRAM safety: before any GPU work we read the free device memory
+(`torch.cuda.mem_get_info`). A model only goes to the GPU when free memory
+covers its budget plus a safety margin; otherwise it runs on the CPU. A CUDA
+out-of-memory error during inference frees the cache and retries on the CPU.
+GPU work is serialised with a lock so concurrent analyses cannot stack up.
+
+MERT is opt-in (`AIDJ_ENABLE_MERT=1`) and loads from the local Hugging Face
+cache only. It needs `trust_remote_code` and is licensed CC BY-NC 4.0
+(non-commercial), so it is never downloaded or enabled implicitly.
+
+SOC2 Rule 2: everything runs locally on files already on disk.
+"""
+from __future__ import annotations
+
+import os
+import threading
+import time
+import uuid
+from typing import Callable, Optional
+
+import numpy as np
+
+ANALYSIS_SR = 22050
+MERT_SR = 24000
+MERT_REPO = "m-a-p/MERT-v1-330M"
+BEAT_THIS_CHECKPOINT = os.environ.get("AIDJ_BEAT_THIS_CKPT", "final0")
+
+# Free-VRAM budgets (MiB) a model needs before it may use the GPU.
+BEAT_THIS_MIN_FREE_MB = 1200
+MERT_MIN_FREE_MB = 2600
+VRAM_SAFETY_MB = 512
+
+# Segmentation parameters (in bars).
+NOVELTY_KERNEL_BARS = 8
+MIN_SECTION_BARS = 4
+PHRASE_BARS = 4
+
+Progress = Callable[[str, float], None]
+
+_gpu_lock = threading.Lock()
+_model_cache: dict = {}
+_model_lock = threading.Lock()
+
+
+def _noop(_stage: str, _pct: float) -> None:
+    pass
+
+
+# ─── Device / readiness ─────────────────────────────────────────────
+
+def gpu_info() -> dict:
+    """Torch / CUDA availability and current free VRAM."""
+    info = {"torch": None, "cuda": False, "device_name": None, "free_mb": 0, "total_mb": 0}
+    try:
+        import torch
+        info["torch"] = torch.__version__
+        if torch.cuda.is_available() and os.environ.get("AIDJ_FORCE_CPU") != "1":
+            free, total = torch.cuda.mem_get_info()
+            info.update(cuda=True, device_name=torch.cuda.get_device_name(0),
+                        free_mb=int(free / 2**20), total_mb=int(total / 2**20))
+    except Exception as e:  # torch missing or driver error
+        info["error"] = str(e)
+    return info
+
+
+def pick_device(min_free_mb: int, info: Optional[dict] = None) -> tuple[str, str]:
+    """Returns (device, reason). GPU only when free VRAM covers budget + margin."""
+    info = info if info is not None else gpu_info()
+    if not info.get("cuda"):
+        return "cpu", "CUDA unavailable"
+    need = min_free_mb + VRAM_SAFETY_MB
+    if info["free_mb"] < need:
+        return "cpu", f"low VRAM: {info['free_mb']} MiB free < {need} MiB needed"
+    return "cuda", f"{info['free_mb']} MiB free"
+
+
+def _beat_this_ckpt_path() -> Optional[str]:
+    if os.path.isfile(BEAT_THIS_CHECKPOINT):
+        return BEAT_THIS_CHECKPOINT
+    try:
+        import torch
+        p = os.path.join(torch.hub.get_dir(), "checkpoints", f"beat_this-{BEAT_THIS_CHECKPOINT}.ckpt")
+        return p if os.path.isfile(p) else None
+    except Exception:
+        return None
+
+
+def beat_this_status() -> dict:
+    try:
+        import beat_this  # noqa: F401
+        installed = True
+    except Exception:
+        installed = False
+    return {
+        "installed": installed,
+        "checkpoint": BEAT_THIS_CHECKPOINT,
+        "weights_cached": _beat_this_ckpt_path() is not None,
+        "min_free_vram_mb": BEAT_THIS_MIN_FREE_MB + VRAM_SAFETY_MB,
+    }
+
+
+def mert_status() -> dict:
+    enabled = os.environ.get("AIDJ_ENABLE_MERT") == "1"
+    cached = False
+    try:
+        from huggingface_hub import try_to_load_from_cache
+        hit = try_to_load_from_cache(MERT_REPO, "config.json")
+        cached = isinstance(hit, str) and os.path.isfile(hit)
+    except Exception:
+        pass
+    return {
+        "repo": MERT_REPO,
+        "enabled": enabled,
+        "weights_cached": cached,
+        "license": "CC BY-NC 4.0 (non-commercial)",
+        "min_free_vram_mb": MERT_MIN_FREE_MB + VRAM_SAFETY_MB,
+    }
+
+
+def models_status() -> dict:
+    gpu = gpu_info()
+    bt = beat_this_status()
+    mert = mert_status()
+    beat_dev, beat_why = pick_device(BEAT_THIS_MIN_FREE_MB, gpu)
+    mert_dev, mert_why = pick_device(MERT_MIN_FREE_MB, gpu)
+    return {
+        "gpu": gpu,
+        "beat_this": {**bt, "device": beat_dev, "device_reason": beat_why},
+        "mert": {**mert, "device": mert_dev, "device_reason": mert_why},
+        "active": {
+            "beats": "beat_this" if bt["installed"] else "librosa",
+            "structure": "mert" if (mert["enabled"] and mert["weights_cached"]) else "spectral",
+        },
+    }
+
+
+# ─── Beat tracking ──────────────────────────────────────────────────
+
+def bpm_from_beats(beats_s: np.ndarray) -> float:
+    """Tempo from beat times, robust to frame-quantised beats and missed beats.
+
+    Each inter-beat gap is rounded to a whole number of beats on its own (so a
+    missed beat counts as 2), the beats are numbered by the cumulative count,
+    and time = period·index + offset is fitted by least squares. Rounding each
+    gap separately matters: numbering by the rounded median (e.g. 460 ms for a
+    468.75 ms beat on a 20 ms grid) accumulates error and skews the tempo.
+    """
+    beats_s = np.asarray(beats_s, dtype=float)
+    if len(beats_s) < 4:
+        return 0.0
+    ibi = np.diff(beats_s)
+    med = float(np.median(ibi))
+    if med <= 0:
+        return 0.0
+    steps = np.round(ibi / med)
+    ok = (steps >= 1) & (np.abs(ibi / np.maximum(steps, 1) - med) < 0.12 * med)
+    if ok.sum() < 3:
+        return round(60.0 / med, 2)
+    idx = np.concatenate([[0.0], np.cumsum(np.where(ok, steps, np.round(ibi / med)))])
+    keep = np.concatenate([[True], ok])
+    period, _ = np.polyfit(idx[keep], beats_s[keep], 1)
+    return round(60.0 / float(period), 2) if period > 0 else round(60.0 / med, 2)
+
+
+def regularize_downbeats(beats_s: np.ndarray, downbeats_s: np.ndarray, meter: int = 4, tol: float = 0.07) -> np.ndarray:
+    """A steady bar grid: every `meter`-th beat, at the phase most detected
+    downbeats agree with. Falls back to phase 0 when there are no votes."""
+    beats_s = np.asarray(beats_s, float)
+    if len(beats_s) < meter:
+        return np.asarray(downbeats_s, float)
+    db = np.asarray(downbeats_s, float)
+    votes = np.zeros(meter)
+    if len(db):
+        nearest = np.min(np.abs(beats_s[:, None] - db[None, :]), axis=1)
+        hit = nearest < tol
+        for i in np.where(hit)[0]:
+            votes[i % meter] += 1
+    return beats_s[int(np.argmax(votes))::meter]
+
+
+def _downbeat_phase(beats_s: np.ndarray, onset_env: np.ndarray, sr: int, hop: int, meter: int = 4) -> int:
+    """Picks which of the `meter` beat phases carries the strongest accents."""
+    if len(beats_s) < meter * 2:
+        return 0
+    frames = np.clip((beats_s * sr / hop).astype(int), 0, len(onset_env) - 1)
+    strength = onset_env[frames]
+    scores = [float(np.mean(strength[p::meter])) for p in range(meter)]
+    return int(np.argmax(scores))
+
+
+def acf_tempo(onset: np.ndarray, sr: int, hop: int, lo: float = 70.0, hi: float = 190.0) -> float:
+    """Tempo from the onset autocorrelation with a harmonic comb (2×, 3×, 4× lag),
+    refined to sub-frame precision. Has the usual octave ambiguity (174 ↔ 87)."""
+    on = onset - onset.mean()
+    ac = np.correlate(on, on, "full")[len(on) - 1:]
+    lags = np.arange(len(ac))
+    bpms = 60.0 * sr / (hop * np.maximum(lags, 1))
+    score = np.full(len(ac), -np.inf)
+    for L in np.where((bpms >= lo) & (bpms <= hi))[0]:
+        score[L] = ac[L] + sum(ac[L * k] / k for k in (2, 3, 4) if L * k < len(ac))
+    L = int(np.argmax(score))
+    if 0 < L < len(score) - 1 and np.isfinite(score[L - 1]) and np.isfinite(score[L + 1]):
+        den = score[L - 1] - 2 * score[L] + score[L + 1]
+        L = L + float(np.clip((score[L - 1] - score[L + 1]) / (2 * den + 1e-12), -0.5, 0.5))
+    return 60.0 * sr / (hop * L)
+
+
+def refine_to_peaks(frames: np.ndarray, onset: np.ndarray, radius: int = 3) -> np.ndarray:
+    """Moves each beat frame to the parabolic peak of the onset envelope nearby.
+    Removes the frame-grid quantisation that biases tempo (e.g. 120 → 117.5 BPM)."""
+    out = []
+    n = len(onset)
+    for f in frames:
+        a, b = max(1, int(f) - radius), min(n - 2, int(f) + radius)
+        if b <= a:
+            out.append(float(f))
+            continue
+        k = a + int(np.argmax(onset[a:b + 1]))
+        den = onset[k - 1] - 2 * onset[k] + onset[k + 1]
+        d = (onset[k - 1] - onset[k + 1]) / (2 * den) if den < 0 else 0.0
+        out.append(k + float(np.clip(d, -0.5, 0.5)))
+    return np.asarray(out)
+
+
+def _librosa_beats(y: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray]:
+    import librosa
+    hop = 256
+    y_perc = librosa.effects.percussive(y)
+    onset = librosa.onset.onset_strength(y=y_perc, sr=sr, hop_length=hop)
+    tempo = acf_tempo(onset, sr, hop)
+    _, beat_frames = librosa.beat.beat_track(onset_envelope=onset, sr=sr, hop_length=hop, bpm=tempo, tightness=200)
+    beats = refine_to_peaks(beat_frames, onset) * hop / sr
+    # Accent = low-frequency onset strength (kick drums land on downbeats).
+    S = np.abs(librosa.stft(y_perc, hop_length=hop))
+    freqs = librosa.fft_frequencies(sr=sr)
+    low = librosa.onset.onset_strength(S=librosa.amplitude_to_db(S[freqs < 200]), sr=sr, hop_length=hop)
+    accent = onset / (onset.max() + 1e-9) + low / (low.max() + 1e-9)
+    phase = _downbeat_phase(beats, accent, sr, hop)
+    return beats, beats[phase::4]
+
+
+def smooth_beat_grid(beats_s: np.ndarray, half_window: int = 8, max_resid_s: float = 0.015) -> np.ndarray:
+    """Removes frame-grid jitter from neural beat times.
+
+    Beat This! reports beats on its 50 fps grid (20 ms), so a cue snapped to
+    such a beat can start up to 10 ms off, which is audible as a flam. The
+    rounding error is unbiased, so a local least-squares line through each
+    beat's neighbours (±`half_window` beats, steady gaps only) predicts the true
+    time to ~2 ms. Where the local fit does not hold (tempo ramps, live
+    drummers, missed beats), the original beat is kept.
+    """
+    b = np.asarray(beats_s, dtype=float)
+    n = len(b)
+    if n < 2 * half_window + 1:
+        return b
+    out = b.copy()
+    for i in range(n):
+        lo, hi = max(0, i - half_window), min(n, i + half_window + 1)
+        seg = b[lo:hi]
+        gaps = np.diff(seg)
+        med = float(np.median(gaps))
+        if med <= 0 or np.any(np.abs(gaps - med) > 0.15 * med):
+            continue
+        idx = np.arange(lo, hi, dtype=float)
+        slope, icpt = np.polyfit(idx, seg, 1)
+        resid = seg - (slope * idx + icpt)
+        if float(np.std(resid)) > max_resid_s:
+            continue
+        out[i] = slope * i + icpt
+    return out
+
+
+def _beat_this_model(device: str):
+    key = ("beat_this", device)
+    with _model_lock:
+        if key not in _model_cache:
+            from beat_this.inference import Audio2Beats
+            _model_cache[key] = Audio2Beats(checkpoint_path=BEAT_THIS_CHECKPOINT, device=device,
+                                            float16=(device == "cuda"), dbn=False)
+        return _model_cache[key]
+
+
+def _drop_model(prefix: str, device: str) -> None:
+    with _model_lock:
+        _model_cache.pop((prefix, device), None)
+
+
+def _empty_cuda_cache() -> None:
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _is_oom(e: BaseException) -> bool:
+    return "out of memory" in str(e).lower() or type(e).__name__ == "OutOfMemoryError"
+
+
+def track_beats(y: np.ndarray, sr: int, progress: Progress = _noop) -> dict:
+    """Beat and downbeat times (ms), tempo, and which backend/device ran."""
+    notes: list[str] = []
+    beats = downbeats = None
+    backend, device = "librosa", "cpu"
+
+    if beat_this_status()["installed"] and os.environ.get("AIDJ_DISABLE_BEAT_THIS") != "1":
+        device, why = pick_device(BEAT_THIS_MIN_FREE_MB)
+        notes.append(f"beat_this device={device} ({why})")
+        for attempt in (device, "cpu") if device == "cuda" else ("cpu",):
+            try:
+                progress("beats", 15)
+                if attempt == "cuda":
+                    with _gpu_lock:
+                        b, d = _beat_this_model("cuda")(y, sr)
+                    _empty_cuda_cache()
+                else:
+                    b, d = _beat_this_model("cpu")(y, sr)
+                raw = np.asarray(b, float)
+                beats = smooth_beat_grid(raw)
+                # Carry each downbeat to its refined beat.
+                d = np.asarray(d, float)
+                downbeats = beats[np.argmin(np.abs(raw[:, None] - d[None, :]), axis=0)] if len(d) and len(raw) else d
+                backend, device = "beat_this", attempt
+                break
+            except Exception as e:
+                if attempt == "cuda" and _is_oom(e):
+                    notes.append("CUDA out of memory: retried on CPU")
+                    _drop_model("beat_this", "cuda")
+                    _empty_cuda_cache()
+                    continue
+                notes.append(f"beat_this failed on {attempt}: {e}")
+                break
+
+    if beats is None or len(beats) < 8:
+        progress("beats", 20)
+        beats, downbeats = _librosa_beats(y, sr)
+        backend, device = "librosa", "cpu"
+
+    raw_downbeats = 0 if downbeats is None else len(downbeats)
+    downbeats = regularize_downbeats(beats, downbeats if downbeats is not None else [])
+
+    return {
+        "beats_ms": [round(float(t) * 1000, 2) for t in beats],
+        "downbeats_ms": [round(float(t) * 1000, 2) for t in downbeats],
+        "bpm": bpm_from_beats(beats),
+        "backend": backend,
+        "device": device,
+        "notes": notes + [f"downbeats regularised to a 4/4 grid ({raw_downbeats} raw -> {len(downbeats)})"],
+    }
+
+
+# ─── Structure ──────────────────────────────────────────────────────
+
+def bar_edges(downbeats_s: np.ndarray, beats_s: np.ndarray, duration_s: float) -> np.ndarray:
+    """Bar start times, extended to cover the whole track with the median bar length."""
+    db = np.asarray(downbeats_s, float)
+    if len(db) < 4:
+        b = np.asarray(beats_s, float)
+        db = b[::4] if len(b) >= 8 else np.arange(0.0, duration_s, 2.0)
+    bar = float(np.median(np.diff(db))) if len(db) > 1 else 2.0
+    pre = np.arange(db[0] - bar, -1e-9, -bar)[::-1]
+    post = np.arange(db[-1] + bar, duration_s, bar)
+    edges = np.concatenate([pre, db, post])
+    return edges[(edges >= 0) & (edges < duration_s)]
+
+
+def _spectral_bar_features(y: np.ndarray, sr: int, edges: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    import librosa
+    hop = 512
+    mfcc = librosa.feature.mfcc(y=y, sr=sr, n_mfcc=13, hop_length=hop)
+    chroma = librosa.feature.chroma_stft(y=y, sr=sr, hop_length=hop)
+    rms = librosa.feature.rms(y=y, hop_length=hop)[0]
+    frames = librosa.time_to_frames(edges, sr=sr, hop_length=hop)
+    frames = np.append(frames, mfcc.shape[1])
+    feats, energy = [], []
+    for a, b in zip(frames[:-1], frames[1:]):
+        b = max(b, a + 1)
+        feats.append(np.concatenate([mfcc[:, a:b].mean(1), chroma[:, a:b].mean(1), [rms[a:b].mean()]]))
+        energy.append(float(np.sqrt(np.mean(rms[a:b] ** 2))))
+    F = np.asarray(feats)
+    F = (F - F.mean(0)) / (F.std(0) + 1e-9)
+    return F, np.asarray(energy)
+
+
+def _mert_bar_features(y: np.ndarray, sr: int, edges: np.ndarray, progress: Progress) -> Optional[np.ndarray]:
+    """Mean MERT embedding per bar, or None when MERT is unavailable/disabled."""
+    st = mert_status()
+    if not (st["enabled"] and st["weights_cached"]):
+        return None
+    try:
+        import torch
+        import soxr
+        from transformers import AutoModel
+        device, _ = pick_device(MERT_MIN_FREE_MB)
+        key = ("mert", device)
+        with _model_lock:
+            if key not in _model_cache:
+                m = AutoModel.from_pretrained(MERT_REPO, trust_remote_code=True, local_files_only=True)
+                _model_cache[key] = m.half().to(device).eval() if device == "cuda" else m.eval()
+            model = _model_cache[key]
+        y24 = soxr.resample(y, sr, MERT_SR).astype(np.float32)
+        chunk = MERT_SR * 10                      # 10 s chunks bound activation memory
+        frames = []
+        lock = _gpu_lock if device == "cuda" else threading.Lock()
+        with lock, torch.inference_mode():
+            for i in range(0, len(y24), chunk):
+                x = torch.from_numpy(y24[i:i + chunk]).unsqueeze(0).to(device)
+                x = (x - x.mean()) / (x.std() + 1e-7)
+                if device == "cuda":
+                    x = x.half()
+                hs = model(x, output_hidden_states=True).hidden_states
+                # Middle layers carry the most structural information.
+                frames.append(torch.stack(hs[6:13]).mean(0)[0].float().cpu().numpy())
+                progress("structure", 60 + 25 * min(1.0, (i + chunk) / len(y24)))
+        _empty_cuda_cache()
+        E = np.concatenate(frames)                 # (T, 1024) at 75 Hz
+        fps = 75.0
+        idx = np.append((edges * fps).astype(int), len(E))
+        bars = [E[a:max(b, a + 1)].mean(0) for a, b in zip(idx[:-1], idx[1:])]
+        F = np.asarray(bars)
+        return (F - F.mean(0)) / (F.std(0) + 1e-9)
+    except Exception as e:
+        if _is_oom(e):
+            _drop_model("mert", "cuda")
+            _empty_cuda_cache()
+        print(f"[structure] MERT unavailable, using spectral features: {e}")
+        return None
+
+
+def foote_novelty(F: np.ndarray, kernel_bars: int = NOVELTY_KERNEL_BARS) -> np.ndarray:
+    """Checkerboard-kernel novelty over the cosine self-similarity of bar features."""
+    n = len(F)
+    if n < 4:
+        return np.zeros(n)
+    U = F / (np.linalg.norm(F, axis=1, keepdims=True) + 1e-9)
+    S = U @ U.T
+    k = max(2, min(kernel_bars, n // 2))
+    g = np.exp(-0.5 * ((np.arange(-k, k) + 0.5) / (k / 2)) ** 2)
+    G = np.outer(g, g)
+    sign = np.ones((2 * k, 2 * k))
+    sign[:k, k:] = -1
+    sign[k:, :k] = -1
+    K = G * sign
+    Sp = np.pad(S, k, mode="edge")
+    nov = np.array([np.sum(Sp[i:i + 2 * k, i:i + 2 * k] * K) for i in range(n)])
+    nov = np.maximum(nov, 0)
+    return nov / (nov.max() + 1e-9)
+
+
+def pick_boundaries(nov: np.ndarray, min_gap: int = MIN_SECTION_BARS, phrase: int = PHRASE_BARS) -> list[int]:
+    """Novelty peaks (bar indices), snapped to phrase multiples when within one bar."""
+    n = len(nov)
+    if n < 2 * min_gap:
+        return []
+    thr = float(np.mean(nov) + 0.5 * np.std(nov))
+    cand = [i for i in range(1, n - 1) if nov[i] >= thr and nov[i] >= nov[i - 1] and nov[i] >= nov[i + 1]]
+    cand.sort(key=lambda i: -nov[i])
+    chosen: list[int] = []
+    for i in cand:
+        snapped = int(round(i / phrase) * phrase)
+        if abs(snapped - i) <= 1 and 0 < snapped < n:
+            i = snapped
+        if i < min_gap or i > n - min_gap:
+            continue
+        if all(abs(i - c) >= min_gap for c in chosen):
+            chosen.append(i)
+    return sorted(chosen)
+
+
+def _cluster_segments(F: np.ndarray, bounds: list[int], threshold: float = 0.85) -> list[int]:
+    """Greedy cosine clustering of segment-mean features (repeated sections share an id)."""
+    edges = [0] + bounds + [len(F)]
+    means = [F[a:b].mean(0) for a, b in zip(edges[:-1], edges[1:])]
+    centroids: list[np.ndarray] = []
+    labels: list[int] = []
+    for m in means:
+        u = m / (np.linalg.norm(m) + 1e-9)
+        sims = [float(u @ (c / (np.linalg.norm(c) + 1e-9))) for c in centroids]
+        if sims and max(sims) >= threshold:
+            labels.append(int(np.argmax(sims)))
+        else:
+            centroids.append(m)
+            labels.append(len(centroids) - 1)
+    return labels
+
+
+def detect_sections(y: np.ndarray, sr: int, beats_ms: list, downbeats_ms: list,
+                    progress: Progress = _noop) -> dict:
+    duration_s = len(y) / sr
+    edges = bar_edges(np.asarray(downbeats_ms) / 1000, np.asarray(beats_ms) / 1000, duration_s)
+    progress("structure", 60)
+    F_spec, energy = _spectral_bar_features(y, sr, edges)
+    F_mert = _mert_bar_features(y, sr, edges, progress)
+    F = F_mert if F_mert is not None and len(F_mert) == len(F_spec) else F_spec
+    backend = "mert" if F is F_mert else "spectral"
+
+    nov = foote_novelty(F)
+    bounds = pick_boundaries(nov)
+    clusters = _cluster_segments(F, bounds)
+    seg_edges = [0] + bounds + [len(edges)]
+    e_ref = float(np.percentile(energy, 95)) + 1e-9 if len(energy) else 1.0
+
+    sections = []
+    for si, (a, b) in enumerate(zip(seg_edges[:-1], seg_edges[1:])):
+        start_ms = float(edges[a]) * 1000
+        end_ms = float(edges[b]) * 1000 if b < len(edges) else duration_s * 1000
+        sections.append({
+            "index": si,
+            "start_ms": round(start_ms, 2),
+            "end_ms": round(end_ms, 2),
+            "start_bar": int(a),
+            "bars": int(b - a),
+            "energy": round(float(min(1.0, energy[a:b].mean() / e_ref)), 4),
+            "novelty": round(float(nov[a]) if a < len(nov) else 0.0, 4),
+            "cluster": int(clusters[si]),
+        })
+    progress("structure", 90)
+    return {"sections": sections, "bar_count": int(len(edges)), "backend": backend}
+
+
+# ─── End-to-end + jobs ──────────────────────────────────────────────
+
+def analyze_file(file_path: str, progress: Progress = _noop) -> dict:
+    import librosa
+    t0 = time.time()
+    progress("loading", 2)
+    y, sr = librosa.load(file_path, sr=ANALYSIS_SR, mono=True)
+    if len(y) < sr:
+        raise ValueError("Audio is shorter than one second")
+    progress("loading", 10)
+    beats = track_beats(y, sr, progress)
+    progress("beats", 55)
+    structure = detect_sections(y, sr, beats["beats_ms"], beats["downbeats_ms"], progress)
+    progress("done", 100)
+    return {
+        "duration_ms": round(len(y) / sr * 1000, 2),
+        "bpm": beats["bpm"],
+        "beats_ms": beats["beats_ms"],
+        "downbeats_ms": beats["downbeats_ms"],
+        "sections": structure["sections"],
+        "bar_count": structure["bar_count"],
+        "backend": {"beats": beats["backend"], "beats_device": beats["device"], "structure": structure["backend"]},
+        "notes": beats["notes"],
+        "elapsed_s": round(time.time() - t0, 2),
+    }
+
+
+_jobs: dict[str, dict] = {}
+_jobs_lock = threading.Lock()
+# One structure analysis at a time: bounds RAM/VRAM regardless of queue concurrency.
+_analysis_slot = threading.Semaphore(1)
+JOB_TTL_S = 600
+
+
+def start_job(file_path: str) -> str:
+    job_id = uuid.uuid4().hex
+    job = {"job_id": job_id, "status": "queued", "stage": "queued", "percent": 0.0,
+           "result": None, "error": None, "created": time.time()}
+    with _jobs_lock:
+        _cleanup_locked()
+        _jobs[job_id] = job
+
+    def progress(stage: str, pct: float) -> None:
+        job["stage"], job["percent"] = stage, round(float(pct), 1)
+
+    def run() -> None:
+        with _analysis_slot:
+            job["status"] = "running"
+            try:
+                job["result"] = analyze_file(file_path, progress)
+                job["status"] = "done"
+            except Exception as e:
+                job["status"], job["error"] = "error", str(e)
+
+    threading.Thread(target=run, daemon=True, name=f"structure-{job_id[:8]}").start()
+    return job_id
+
+
+def get_job(job_id: str) -> Optional[dict]:
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        return dict(job) if job else None
+
+
+def _cleanup_locked() -> None:
+    now = time.time()
+    for k in [k for k, j in _jobs.items() if j["status"] in ("done", "error") and now - j["created"] > JOB_TTL_S]:
+        del _jobs[k]
