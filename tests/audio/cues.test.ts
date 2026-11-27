@@ -134,3 +134,11 @@ describe('merging user and AI cues', () => {
     expect(merged[0]).toBe(ai[0]);
   });
 });
+
+describe('silent edges', () => {
+  it('a near-silent fade-out tail does not become the OUTRO', () => {
+    const a = track([[0.3, 16, 0], [0.55, 16, 1], [1.0, 16, 2], [0.2, 8, 3], [1.0, 16, 2], [0.4, 16, 4], [0.04, 4, 5]]);
+    // The tail (bar 88) folds into the last real section, which starts at bar 72.
+    expect(at(generateHotCues(a), 'OUTRO')).toBeCloseTo(barMs(72), 6);
+  });
+});

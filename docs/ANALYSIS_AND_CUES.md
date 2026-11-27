@@ -124,3 +124,32 @@ Run in the app (Electron, RTX 4060, 2026-11-27):
 - [x] Library BPM updated from Beat This!
 - [ ] A real track with vocals, drops and breaks: check that the pad placement feels right
   by ear
+
+### Real tracks (CC BY 4.0, Kevin MacLeod, incompetech.com), 2026-11-27
+
+| Track | Official BPM | Detected | Pads (bar numbers) |
+|---|---|---|---|
+| Brain Dance | 124 | 124.00 | INTRO 0 · BEAT 8 · CORO 40/72/80 · BREAK 64 · RE-BEAT 72 · OUTRO 95 |
+| Exit the Premises | 128 | 127.99 | INTRO 0 · BEAT 4 · CORO 16/28/60 · BREAK — · RE-BEAT — · OUTRO 74 |
+| Disco con Tutti (live horns) | 115 | 115.00 | INTRO 0 · BEAT 16 · CORO 32/48/80 · BREAK 56 · RE-BEAT 64 · OUTRO 97 |
+| Cloud Dancer | 214 | 107 (half-time) | INTRO 0 · BEAT 4 · CORO 24/60/72 · BREAK 36 · RE-BEAT 40 · OUTRO 88 |
+
+Beat This! took 9–17 s per track, including decoding, on an RTX 4060.
+
+- **First run:** BREAK and RE-BEAT were empty on 3 of the 4 tracks. Section energy was
+  plain loudness, and mastered dance music barely changes in loudness between a drop and a
+  breakdown (every section came out between 0.8 and 0.9).
+- **Fix:** energy is now a per-bar *drive*, made of 40 % bass (< 150 Hz), 40 % percussive
+  onset strength and 20 % loudness, each stretched to the track's own 0–1 range. Bass and
+  percussion also get more weight in the segmentation features.
+- **Breaks found after the fix:** Disco con Tutti's 8-bar bass gap (bars 56–64,
+  drive 0.08), Brain Dance's dip at bar 64, and Cloud Dancer's two 4-bar breaks
+  (bars 36 and 84).
+- **Exit the Premises** has no breakdown, only a 2-bar dip, so its BREAK pad stays empty.
+  Its drumless ending (bar 74) becomes OUTRO.
+- **Other rule changes:**
+  - Short near-silent sections at the start or end are folded into their neighbour, so
+    OUTRO is never placed on the final fade.
+  - "Loud" now also requires being within 0.15 of the track's peak energy.
+- **Cloud Dancer's tempo:** Beat This! tracks it at half-time (107). That's a valid DJ
+  reading, but a preference for a BPM range would be a later addition.

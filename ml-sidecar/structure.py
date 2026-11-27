@@ -378,22 +378,55 @@ def bar_edges(downbeats_s: np.ndarray, beats_s: np.ndarray, duration_s: float) -
     return edges[(edges >= 0) & (edges < duration_s)]
 
 
+# Weights of the per-bar "drive" (how hard a bar pushes). Mastered dance music is
+# so compressed that loudness barely moves between a drop and a breakdown; the
+# kick/bass and the percussion are what actually leave in a break.
+DRIVE_WEIGHTS = {"bass": 0.4, "perc": 0.4, "rms": 0.2}
+BASS_HZ = 150.0
+# Extra weight of the bass/percussion dimensions in the segmentation features.
+DRIVE_FEATURE_WEIGHT = 3.0
+
+
+def robust_unit(v: np.ndarray, lo_pct: float = 5, hi_pct: float = 95) -> np.ndarray:
+    """Per-track 5th–95th percentile range mapped to 0–1 (clipped)."""
+    v = np.asarray(v, float)
+    if len(v) == 0:
+        return v
+    lo, hi = np.percentile(v, lo_pct), np.percentile(v, hi_pct)
+    if hi - lo < 1e-9:
+        return np.full(len(v), 0.5)
+    return np.clip((v - lo) / (hi - lo), 0.0, 1.0)
+
+
 def _spectral_bar_features(y: np.ndarray, sr: int, edges: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per-bar segmentation features and per-bar drive (0–1)."""
     import librosa
     hop = 512
-    mfcc = librosa.feature.mfcc(y=y, sr=sr, n_mfcc=13, hop_length=hop)
-    chroma = librosa.feature.chroma_stft(y=y, sr=sr, hop_length=hop)
-    rms = librosa.feature.rms(y=y, hop_length=hop)[0]
-    frames = librosa.time_to_frames(edges, sr=sr, hop_length=hop)
-    frames = np.append(frames, mfcc.shape[1])
-    feats, energy = [], []
+    S = np.abs(librosa.stft(y, hop_length=hop))
+    freqs = librosa.fft_frequencies(sr=sr)
+    mel = librosa.feature.melspectrogram(S=S ** 2, sr=sr)
+    mfcc = librosa.feature.mfcc(S=librosa.power_to_db(mel), n_mfcc=13)
+    chroma = librosa.feature.chroma_stft(S=S ** 2, sr=sr)
+    rms = librosa.feature.rms(S=S)[0]
+    bass = np.sqrt(np.mean(S[freqs < BASS_HZ] ** 2, axis=0))
+    perc = librosa.onset.onset_strength(y=librosa.effects.percussive(y, margin=2.0), sr=sr, hop_length=hop)
+    n = min(S.shape[1], len(perc))
+    frames = np.append(librosa.time_to_frames(edges, sr=sr, hop_length=hop), n)
+    feats, R, B, P = [], [], [], []
     for a, b in zip(frames[:-1], frames[1:]):
+        a = min(a, n - 1)
         b = max(b, a + 1)
-        feats.append(np.concatenate([mfcc[:, a:b].mean(1), chroma[:, a:b].mean(1), [rms[a:b].mean()]]))
-        energy.append(float(np.sqrt(np.mean(rms[a:b] ** 2))))
+        feats.append(np.concatenate([mfcc[:, a:b].mean(1), chroma[:, a:b].mean(1)]))
+        R.append(float(np.sqrt(np.mean(rms[a:b] ** 2))))
+        B.append(float(np.sqrt(np.mean(bass[a:b] ** 2))))
+        P.append(float(np.mean(perc[a:b])))
+    R, B, P = robust_unit(R), robust_unit(B), robust_unit(P)
+    drive = DRIVE_WEIGHTS["bass"] * B + DRIVE_WEIGHTS["perc"] * P + DRIVE_WEIGHTS["rms"] * R
     F = np.asarray(feats)
     F = (F - F.mean(0)) / (F.std(0) + 1e-9)
-    return F, np.asarray(energy)
+    D = np.stack([R, B, P], axis=1)
+    D = (D - D.mean(0)) / (D.std(0) + 1e-9) * DRIVE_FEATURE_WEIGHT
+    return np.concatenate([F, D], axis=1), drive
 
 
 def _mert_bar_features(y: np.ndarray, sr: int, edges: np.ndarray, progress: Progress) -> Optional[np.ndarray]:
@@ -512,7 +545,6 @@ def detect_sections(y: np.ndarray, sr: int, beats_ms: list, downbeats_ms: list,
     bounds = pick_boundaries(nov)
     clusters = _cluster_segments(F, bounds)
     seg_edges = [0] + bounds + [len(edges)]
-    e_ref = float(np.percentile(energy, 95)) + 1e-9 if len(energy) else 1.0
 
     sections = []
     for si, (a, b) in enumerate(zip(seg_edges[:-1], seg_edges[1:])):
@@ -524,7 +556,8 @@ def detect_sections(y: np.ndarray, sr: int, beats_ms: list, downbeats_ms: list,
             "end_ms": round(end_ms, 2),
             "start_bar": int(a),
             "bars": int(b - a),
-            "energy": round(float(min(1.0, energy[a:b].mean() / e_ref)), 4),
+            # Mean bar drive (bass + percussion + loudness, per-track 0–1 scale).
+            "energy": round(float(energy[a:b].mean()), 4),
             "novelty": round(float(nov[a]) if a < len(nov) else 0.0, 4),
             "cluster": int(clusters[si]),
         })

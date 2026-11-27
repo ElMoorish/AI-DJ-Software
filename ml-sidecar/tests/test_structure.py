@@ -217,3 +217,34 @@ def test_smooth_beat_grid_leaves_tempo_changes_and_gaps_alone():
     assert np.max(np.abs(out - beats)) < 1e-9
     gappy = np.delete(np.arange(60) * 0.5, 30)              # a missed beat
     assert np.allclose(structure.smooth_beat_grid(gappy)[25:35], gappy[25:35])
+
+
+def test_breakdown_at_equal_loudness_scores_low_energy():
+    """Mastered tracks keep loudness constant: a breakdown is found by its missing kick/bass."""
+    bpm, beat = 125.0, 60 / 125.0
+    bars = 48
+    n = int(bars * 4 * beat * SR)
+    t = np.arange(n) / SR
+    y = np.zeros(n)
+    rng = np.random.default_rng(1)
+    L = int(0.08 * SR)
+    kick = np.exp(-np.arange(L) / (0.02 * SR)) * np.sin(2 * np.pi * 55 * np.arange(L) / SR)
+    for k in range(bars * 4):
+        bar = k // 4
+        a = int(k * beat * SR)
+        if 16 <= bar < 24:
+            continue                                     # breakdown: no kick
+        y[a:a + L] += kick[: max(0, min(L, n - a))]
+    pad = 0.3 * np.sin(2 * np.pi * 523 * t) + 0.02 * rng.standard_normal(n)
+    y += pad
+    # Equalise loudness per bar so only the content differs, like a mastered track.
+    bar_len = int(4 * beat * SR)
+    for b in range(bars):
+        seg = y[b * bar_len:(b + 1) * bar_len]
+        seg *= 0.3 / (np.sqrt(np.mean(seg ** 2)) + 1e-9)
+    beats_ms = (np.arange(bars * 4) * beat * 1000).tolist()
+    out = structure.detect_sections(y.astype(np.float32), SR, beats_ms, beats_ms[::4])
+    brk = [s for s in out["sections"] if 15 <= s["start_bar"] <= 17]
+    assert brk, [s["start_bar"] for s in out["sections"]]
+    others = [s["energy"] for s in out["sections"] if s is not brk[0]]
+    assert brk[0]["energy"] < min(others) - 0.3

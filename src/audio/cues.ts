@@ -162,7 +162,7 @@ export function generateHotCues(a: StructureAnalysis): HotCueSet {
     cues[slotOf(label)] = makeCue(label, pos, basis);
   };
 
-  const secs = [...a.sections].sort((x, y) => x.start_ms - y.start_ms);
+  const secs = trimSilentEdges([...a.sections].sort((x, y) => x.start_ms - y.start_ms));
   put('INTRO', bars[0] ?? 0, secs.length >= 3 ? 'structure' : 'phrase-grid');
 
   if (secs.length < 3) {
@@ -171,7 +171,9 @@ export function generateHotCues(a: StructureAnalysis): HotCueSet {
   }
 
   const maxE = Math.max(...secs.map(s => s.energy), 1e-6);
-  const hiThr = 0.75 * maxE;
+  // "Loud" = within 75 % of the peak AND within 0.15 of it: energies are
+  // per-track 0–1, so a fixed margin matters when the peak is high.
+  const hiThr = Math.max(0.75 * maxE, maxE - 0.15);
   const intro = secs[0];
   const last = secs[secs.length - 1];
 
@@ -208,6 +210,32 @@ export function generateHotCues(a: StructureAnalysis): HotCueSet {
   else put('OUTRO', Math.max(0, a.duration_ms - 16 * barLength(a)), 'structure');
 
   return cues;
+}
+
+/** A short fade-in or fade-out tail is not a musical section. */
+export const SILENT_EDGE_ENERGY = 0.15;
+export const SILENT_EDGE_MAX_BARS = 8;
+
+/**
+ * Folds near-silent, short sections at either end of the track into their
+ * neighbour, so OUTRO lands where the mix-out starts, not on the last fade.
+ */
+export function trimSilentEdges(secs: StructureSection[]): StructureSection[] {
+  const out = secs.map(s => ({ ...s }));
+  const silent = (s: StructureSection) => s.energy < SILENT_EDGE_ENERGY && s.bars <= SILENT_EDGE_MAX_BARS;
+  while (out.length > 1 && silent(out[out.length - 1])) {
+    const tail = out.pop()!;
+    const prev = out[out.length - 1];
+    prev.end_ms = tail.end_ms;
+    prev.bars += tail.bars;
+  }
+  while (out.length > 1 && silent(out[0])) {
+    const head = out.shift()!;
+    out[0].start_ms = head.start_ms;
+    out[0].start_bar = head.start_bar;
+    out[0].bars += head.bars;
+  }
+  return out;
 }
 
 /** Chronological order of the pads in a typical track (used by the phrase grid). */
