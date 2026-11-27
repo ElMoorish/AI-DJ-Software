@@ -16,10 +16,12 @@ interface KnobProps {
   label: string;
   size?: number;
   color?: string;
+  /** Narrow decks: hide the numeric readout (shown as a tooltip instead). */
+  compact?: boolean;
   onChange: (v: number) => void;
 }
 
-const Knob = memo<KnobProps>(({ value, min = -12, max = 6, label, size = 44, color = '#7c6dff', onChange }) => {
+const Knob = memo<KnobProps>(({ value, min = -12, max = 6, label, size = 44, color = '#7c6dff', compact = false, onChange }) => {
   const dragging = useRef(false);
   const startY = useRef(0);
   const startVal = useRef(value);
@@ -67,6 +69,7 @@ const Knob = memo<KnobProps>(({ value, min = -12, max = 6, label, size = 44, col
     <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2, cursor: 'ns-resize' }}>
       {/* No SVG drop-shadow filter: it forces a GPU re-raster on every value change. */}
       <svg width={size} height={size} onMouseDown={handleMouseDown} onDoubleClick={() => onChange(0)}>
+        <title>{`${label} ${value >= 0 ? '+' : ''}${value.toFixed(1)} dB (double-click to reset)`}</title>
         <circle cx={cx} cy={cy} r={r} fill="none" stroke="rgba(255,255,255,0.06)" strokeWidth="3" />
         <circle cx={cx} cy={cy} r={r - 6} fill="rgba(255,255,255,0.04)" />
         <path
@@ -78,9 +81,11 @@ const Knob = memo<KnobProps>(({ value, min = -12, max = 6, label, size = 44, col
       <span style={{ fontSize: 9, fontWeight: 700, letterSpacing: '0.1em', textTransform: 'uppercase', color: 'var(--text-muted)' }}>
         {label}
       </span>
-      <span style={{ fontSize: 10, fontWeight: 600, fontFamily: 'JetBrains Mono, monospace', color }}>
-        {value >= 0 ? '+' : ''}{value.toFixed(0)}
-      </span>
+      {!compact && (
+        <span style={{ fontSize: 10, fontWeight: 600, fontFamily: 'JetBrains Mono, monospace', color }}>
+          {value >= 0 ? '+' : ''}{value.toFixed(0)}
+        </span>
+      )}
     </div>
   );
 });
@@ -208,6 +213,11 @@ const DeckPanel = memo<{ deck: DeckId; containerWidth: number }>(({ deck, contai
   const accentGlow = isA ? 'rgba(124,109,255,0.4)' : 'rgba(0,212,255,0.35)';
   const hasTrack = !!state.track_id;
   const ready = state.load_status === 'ready';
+  // Below this width the full-size controls row overflows the deck panel
+  // (e.g. with DevTools docked, or a 1200 px window).
+  const compact = containerWidth < 440;
+  const knobSize = compact ? 32 : 40;
+  const padX = compact ? 7 : 10;
 
   useEffect(() => {
     if (!state.track_id) { setWaveform(null); return; }
@@ -307,7 +317,7 @@ const DeckPanel = memo<{ deck: DeckId; containerWidth: number }>(({ deck, contai
       <DeckClock deck={deck} accentColor={accentColor} altColor={altColor} isPlaying={state.is_playing} />
 
       {/* Controls row */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexDirection: isA ? 'row' : 'row-reverse' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: compact ? 4 : 6, flexDirection: isA ? 'row' : 'row-reverse' }}>
         {/* Pitch nudge (held) */}
         <div style={{ display: 'flex', gap: 3 }}>
           <button title="Nudge slower" disabled={!ready} style={smallBtn}
@@ -320,7 +330,7 @@ const DeckPanel = memo<{ deck: DeckId; containerWidth: number }>(({ deck, contai
           onClick={() => engine.cue(deck)}
           disabled={!ready}
           style={{
-            padding: '0 10px', height: 28, background: `${accentColor}18`,
+            padding: `0 ${padX}px`, height: 28, background: `${accentColor}18`,
             border: `1px solid ${accentColor}35`, borderRadius: 6, color: accentColor,
             fontSize: 11, fontWeight: 700, letterSpacing: '0.08em', cursor: 'pointer', textTransform: 'uppercase',
           }}
@@ -352,7 +362,7 @@ const DeckPanel = memo<{ deck: DeckId; containerWidth: number }>(({ deck, contai
           disabled={!ready}
           title="Toggle loop (creates a 4-beat loop at the playhead if none is set)"
           style={{
-            padding: '0 10px', height: 28,
+            padding: `0 ${padX}px`, height: 28,
             background: state.loop_active ? 'rgba(249,115,22,0.18)' : 'rgba(255,255,255,0.05)',
             border: `1px solid ${state.loop_active ? 'rgba(249,115,22,0.4)' : 'rgba(255,255,255,0.08)'}`,
             borderRadius: 6, color: state.loop_active ? '#f97316' : 'var(--text-muted)',
@@ -360,10 +370,10 @@ const DeckPanel = memo<{ deck: DeckId; containerWidth: number }>(({ deck, contai
           }}
         >↺ LOOP</button>
 
-        <div style={{ display: 'flex', gap: 8, marginLeft: 'auto', alignItems: 'center' }}>
-          <Knob value={state.eq_low} label="Low" color={accentColor} size={40} onChange={onEqLow} />
-          <Knob value={state.eq_mid} label="Mid" color={accentColor} size={40} onChange={onEqMid} />
-          <Knob value={state.eq_high} label="Hi" color={accentColor} size={40} onChange={onEqHigh} />
+        <div style={{ display: 'flex', gap: compact ? 4 : 8, marginLeft: isA ? 'auto' : 0, marginRight: isA ? 0 : 'auto', alignItems: 'center' }}>
+          <Knob value={state.eq_low} label="Low" color={accentColor} size={knobSize} compact={compact} onChange={onEqLow} />
+          <Knob value={state.eq_mid} label="Mid" color={accentColor} size={knobSize} compact={compact} onChange={onEqMid} />
+          <Knob value={state.eq_high} label="Hi" color={accentColor} size={knobSize} compact={compact} onChange={onEqHigh} />
           {/* Channel fader */}
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 }}>
             <input
@@ -371,7 +381,7 @@ const DeckPanel = memo<{ deck: DeckId; containerWidth: number }>(({ deck, contai
               value={state.volume}
               aria-label={`Deck ${deck} volume`}
               onChange={e => engine.setVolume(deck, parseFloat(e.target.value))}
-              style={{ writingMode: 'vertical-lr', direction: 'rtl', height: 44, width: 14 }}
+              style={{ writingMode: 'vertical-lr', direction: 'rtl', height: knobSize + 4, width: 14 }}
             />
             <span style={{ fontSize: 9, fontWeight: 700, letterSpacing: '0.1em', color: 'var(--text-muted)' }}>VOL</span>
           </div>

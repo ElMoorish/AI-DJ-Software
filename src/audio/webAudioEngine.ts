@@ -97,6 +97,12 @@ interface DeckChannel {
 
   playing: boolean;
   anchor: TransportAnchor;
+  /**
+   * The segment in force before the last rate/loop change. Audio scheduled
+   * before `anchor.contextTime` is still reaching the speakers for one output
+   * latency, so the audible playhead keeps following this until it catches up.
+   */
+  prev: { anchor: TransportAnchor; loop: LoopWindow | null } | null;
   /** Position (sec) while paused / stopped. */
   pausedSec: number;
   cueSec: number;
@@ -351,7 +357,8 @@ export class AudioEngine {
     if (!ch.buffer) return;
     const bpm = ch.meta?.bpm ?? 0;
     const len = bpm > 0 ? beatsToSec(beats, bpm) / ch.rate : DEFAULT_LOOP_SEC;
-    const start = this.currentSec(ch);
+    // Start where the DJ hears the playhead, not one output latency ahead of it.
+    const start = this.audibleSec(ch);
     this.setLoop(deck, start * 1000, (start + len) * 1000);
   }
 
@@ -392,6 +399,7 @@ export class AudioEngine {
     const r = clamp(rate, RATE_MIN, RATE_MAX);
     const now = this.context().currentTime;
     if (ch.playing && ch.buffer) {
+      ch.prev = { anchor: ch.anchor, loop: this.activeLoop(ch) };
       ch.anchor = reanchor(ch.anchor, now, r, this.activeLoop(ch), ch.buffer.duration);
       if (ch.source) smoothTo(ch.source.playbackRate, r, now, SMOOTHING.rate);
     }
@@ -506,7 +514,7 @@ export class AudioEngine {
     const ch: DeckChannel = {
       id, meta: null, buffer: null, status: 'empty', error: null, loadToken: 0,
       source: null, sourceGain: null, eqLow, eqMid, eqHigh, fader, xfade,
-      playing: false, anchor: { contextTime: 0, positionSec: 0, rate: 1 },
+      playing: false, anchor: { contextTime: 0, positionSec: 0, rate: 1 }, prev: null,
       pausedSec: 0, cueSec: 0, loop: null, loopActive: false, rate: 1,
       eqDb: { low: 0, mid: 0, high: 0 }, volume: 1,
       snapshot: undefined as unknown as EngineDeckState,
@@ -531,18 +539,16 @@ export class AudioEngine {
     return ch.loopActive ? ch.loop : null;
   }
 
-  /** Scheduled (not yet necessarily audible) position, used for edits. */
-  private currentSec(ch: DeckChannel): number {
-    if (!ch.buffer) return 0;
-    if (!ch.playing) return ch.pausedSec;
-    return positionAt(ch.anchor, this.context().currentTime, this.activeLoop(ch), ch.buffer.duration);
-  }
-
   /** Position the listener hears now (output-latency compensated). */
   private audibleSec(ch: DeckChannel): number {
     if (!ch.buffer) return 0;
     if (!ch.playing) return ch.pausedSec;
-    return positionAt(ch.anchor, this.audibleContextTime(), this.activeLoop(ch), ch.buffer.duration);
+    const t = this.audibleContextTime();
+    if (ch.prev) {
+      if (t < ch.anchor.contextTime) return positionAt(ch.prev.anchor, t, ch.prev.loop, ch.buffer.duration);
+      ch.prev = null;
+    }
+    return positionAt(ch.anchor, t, this.activeLoop(ch), ch.buffer.duration);
   }
 
   /**
@@ -600,6 +606,8 @@ export class AudioEngine {
     ch.source = src;
     ch.sourceGain = g;
     ch.anchor = { contextTime: when, positionSec: offset, rate: ch.rate };
+    // A fresh start (play/seek) shows its target immediately.
+    ch.prev = null;
   }
 
   /** Fades the live source out over DECLICK_SEC and releases it. */
@@ -622,6 +630,7 @@ export class AudioEngine {
     if (ch.playing && ch.source) {
       const now = this.context().currentTime;
       // Re-anchor under the old loop so the position stays continuous.
+      ch.prev = { anchor: ch.anchor, loop: this.activeLoop(ch) };
       ch.anchor = reanchor(ch.anchor, now, ch.rate, this.activeLoop(ch), buffer.duration);
       ch.loop = win;
       ch.loopActive = active;

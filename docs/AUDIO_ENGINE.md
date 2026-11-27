@@ -58,12 +58,33 @@ Automated (`npx vitest run tests/audio`, using a fake `AudioContext`):
 - [x] The PCM cache decodes once, shares concurrent decodes, is bounded by bytes and doesn't cache failures
 - [x] A stale load is superseded; load errors are shown on the deck
 
-Manual, in the running app (`npm run electron:dev`, DevTools console):
+Measured in the running app (Electron 30, dev build, 48 kHz output, 75 ms output
+latency), driven over the DevTools protocol on 2026-11-27 with two generated
+120/128 BPM click tracks:
 
-- [ ] Load a track and play it: audio is audible and the playhead moves smoothly at 60 fps
-- [ ] Click the waveform repeatedly while playing, then check `__aidjAudio.lastSeekLatencyMs`: should be < 5
-- [ ] Reload the same track on deck B: `__aidjAudio.getCacheStats().misses` doesn't increase
-- [ ] Turn on LOOP on a drum loop and listen for 30 s: no click at the wrap point, no drift
+- [x] Library right-click → Load to Deck A → Play → LOOP → waveform click-to-seek all work through the real UI
+- [x] 300 seeks while playing: median 0.0 ms, p99 0.1 ms, max **0.2 ms**
+- [x] Reloading the same track on deck B: no extra decode (cache misses unchanged, reload took 2.3 ms)
+- [x] Audio clock vs wall clock over 2 s: 0.6 ms apart, never stepped backwards
+- [x] 500 ms loop: boundaries frame-aligned at 48 kHz, playhead never passed the loop end
+- [x] Rate nudge and loop changes: playhead jump ≤ 0.1 ms (was about 80 ms before the fix in the next section)
+- [x] 60.5 fps while playing; worst frame gap 18.7 ms
+- [x] The peak meter shows the real signal (−9.3 dBFS on the test track)
+- [x] The track stops at its natural end at 90000 ms
+- [x] The deck controls fit when the panel is narrow (DevTools docked): compact mode under 440 px
+
+Still needs a listener (can't be measured over the debugging protocol):
+
+- [ ] Leave LOOP on a drum loop for 30 s: no click at the wrap point
 - [ ] Sweep the EQ knobs, channel fader and crossfader quickly: no zipper noise or clicks
-- [ ] Hold nudge +/−: the tempo shifts and the playhead stays continuous after release
-- [ ] DevTools → Performance: the playhead doesn't re-render `MixerBar` (only canvases and text nodes update)
+- [ ] Hold nudge +/−: the tempo audibly shifts and recovers
+
+### Fixed during app testing
+
+- **Playhead jumped on nudge.** The display shows what is audible, which is one output
+  latency (about 75 ms) behind the scheduled audio. A rate or loop change re-anchors at the
+  scheduled time, so the playhead jumped ahead and then froze. The engine now keeps the
+  previous segment until the audible clock reaches the new anchor. A beat loop now also
+  starts at the audible position.
+- **Deck controls overflowed** in narrow windows. Decks now switch to 32 px knobs and show
+  the knob values as tooltips.

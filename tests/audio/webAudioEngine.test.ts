@@ -172,6 +172,59 @@ describe('AudioEngine transport on the audio clock', () => {
   });
 });
 
+describe('AudioEngine audible playhead with output latency', () => {
+  // Regression: in the real app (75 ms output latency) a nudge made the
+  // displayed playhead jump ~80 ms ahead, then freeze until audio caught up.
+  function lagged(lag = 0.075) {
+    const ctx = new FakeAudioContext();
+    ctx.outputLag = lag;
+    const engine = new AudioEngine({ createContext: () => ctx as unknown as AudioContext, ipc: { invoke: async () => ({}) }, now: () => ctx.perfNow });
+    engine.loadBuffer('A', META, new FakeAudioBuffer(44100, 180) as unknown as AudioBuffer);
+    return { ctx, engine };
+  }
+
+  it('reports what is heard: one output latency behind the scheduled position', async () => {
+    const { ctx, engine } = lagged();
+    await engine.play('A');
+    ctx.currentTime = 10;
+    expect(engine.getPositionMs('A')).toBeCloseTo(9925, 6);
+  });
+
+  it('a rate change does not jump the audible playhead', async () => {
+    const { ctx, engine } = lagged();
+    await engine.play('A');
+    ctx.currentTime = 10;
+    const before = engine.getPositionMs('A');
+    engine.setPlaybackRate('A', 1.015);
+    expect(engine.getPositionMs('A')).toBeCloseTo(before, 6);
+    // While the old-rate audio drains, the playhead keeps moving at the old rate…
+    ctx.currentTime = 10.05;
+    expect(engine.getPositionMs('A')).toBeCloseTo(9975, 6);
+    // …then continues from the new anchor at the new rate, with no step.
+    ctx.currentTime = 10.075;
+    expect(engine.getPositionMs('A')).toBeCloseTo(10_000, 6);
+    ctx.currentTime = 11.075;
+    expect(engine.getPositionMs('A')).toBeCloseTo(11_015, 6);
+  });
+
+  it('changing a loop while playing does not jump the audible playhead', async () => {
+    const { ctx, engine } = lagged();
+    await engine.play('A');
+    ctx.currentTime = 10;
+    const before = engine.getPositionMs('A');
+    engine.setLoop('A', 9000, 12_000);
+    expect(engine.getPositionMs('A')).toBeCloseTo(before, 6);
+  });
+
+  it('a beat loop starts at the audible position', async () => {
+    const { ctx, engine } = lagged();
+    await engine.play('A');
+    ctx.currentTime = 10;
+    engine.setBeatLoop('A', 4);
+    expect(engine.getDeck('A').loop_start_ms).toBeCloseTo(9925, 0);
+  });
+});
+
 describe('AudioEngine sample-accurate loops', () => {
   let ctx: FakeAudioContext;
   let engine: AudioEngine;

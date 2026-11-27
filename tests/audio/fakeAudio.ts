@@ -108,8 +108,14 @@ export class FakeAudioContext {
     this.decodeCalls++;
     return new FakeAudioBuffer(44100, this.decodeDurationSec);
   }
-  /** No output timestamp: engine falls back to currentTime (deterministic). */
-  getOutputTimestamp() { return { contextTime: 0, performanceTime: 0 }; }
+  /** Simulated output latency (s). 0 → no timestamp, engine uses currentTime. */
+  outputLag = 0;
+  /** Fixed performance.now() paired with the timestamp (engine `now` should return it). */
+  perfNow = 1000;
+  getOutputTimestamp() {
+    if (!this.outputLag) return { contextTime: 0, performanceTime: 0 };
+    return { contextTime: Math.max(0, this.currentTime - this.outputLag), performanceTime: this.perfNow };
+  }
 
   liveSources() { return this.sources.filter(s => s.startedAt && s.stoppedAt === null); }
 }
