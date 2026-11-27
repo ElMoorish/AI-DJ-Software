@@ -26,7 +26,10 @@ let analysis: AnalysisManager;
 let trackRepo: TrackRepository;
 let playlistRepo: PlaylistRepository;
 let vectors: VectorStore;
+/** Main-process transport state. Playback itself runs in the renderer's Web Audio engine. */
 let mixer: Mixer;
+/** Upper bound for `audio:read-track` (1 GiB, a ~100 min 24-bit/96 kHz WAV). */
+const AUDIO_READ_MAX_BYTES = 1024 * 1024 * 1024;
 let sequencer: PlaylistSequencer;
 let devices: DeviceManager;
 let mlApiKey: string;
@@ -631,7 +634,25 @@ function registerIpcHandlers(win: BrowserWindow) {
     const track = await trackRepo.getTrack(trackId);
     if (!track) throw new Error(`Track not found: ${trackId}`);
     await mixer.loadTrack(deck === 'A' ? 0 : 1, track);
-    return { success: true };
+    // The renderer's Web Audio engine owns playback; it needs the metadata.
+    return { success: true, track };
+  });
+
+  /**
+   * Raw bytes of a library track for the renderer's in-memory PCM engine.
+   * The renderer only passes a track id: the path always comes from the DB,
+   * so this cannot be used to read arbitrary files.
+   */
+  ipcMain.handle('audio:read-track', async (_event, trackId: string) => {
+    if (typeof trackId !== 'string' || trackId.length === 0) throw new Error('Invalid track id');
+    const track = await trackRepo.getTrack(trackId);
+    if (!track) throw new Error(`Track not found: ${trackId}`);
+    const filePath = path.resolve(String(track.file_path));
+    if (filePath.includes('\0')) throw new Error('Invalid track path');
+    const stat = await fs.promises.stat(filePath);
+    if (!stat.isFile()) throw new Error('Track path is not a file');
+    if (stat.size > AUDIO_READ_MAX_BYTES) throw new Error('Track file is too large to load into memory');
+    return fs.promises.readFile(filePath);
   });
 
   ipcMain.handle('playlist:update-track-automation', async (_event, { playlistId, trackId, automationJson }: any) => {

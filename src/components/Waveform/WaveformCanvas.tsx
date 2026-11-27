@@ -5,7 +5,9 @@ interface WaveformProps {
   data: WaveformData;
   width: number;
   height: number;
-  playheadMs: number;       // animates via rAF from parent
+  playheadMs: number;       // fallback playhead when getPlayheadMs is absent
+  /** Read per animation frame (audio-clock playhead) without React re-renders. */
+  getPlayheadMs?: () => number;
   onSeek?: (ms: number) => void;
   bpm?: number;             // for beat grid
   zoomLevel?: number;       // px per second (default = full width)
@@ -29,6 +31,7 @@ const WaveformCanvas: React.FC<WaveformProps> = ({
   width,
   height,
   playheadMs,
+  getPlayheadMs,
   onSeek,
   bpm,
   zoomLevel,
@@ -55,7 +58,7 @@ const WaveformCanvas: React.FC<WaveformProps> = ({
     const h = canvas.height / dpr;
 
     const dur = data.duration_ms || 1;
-    const curPos = playheadRef.current;
+    const curPos = getPlayheadMs ? getPlayheadMs() : playheadRef.current;
 
     // Zoom: pixels per ms
     const pxPerMs = zoomLevel
@@ -155,7 +158,7 @@ const WaveformCanvas: React.FC<WaveformProps> = ({
       ctx.font = 'bold 11px monospace';
       ctx.fillText(`DECK ${label}`, 8, h - 8);
     }
-  }, [data, bpm, zoomLevel, scrollOffsetMs, label]);
+  }, [data, bpm, zoomLevel, scrollOffsetMs, label, getPlayheadMs]);
 
   // rAF animation loop
   useEffect(() => {
@@ -198,8 +201,6 @@ const WaveformCanvas: React.FC<WaveformProps> = ({
   return (
     <canvas
       ref={canvasRef}
-      width={width}
-      height={height}
       className="cursor-pointer block"
       onClick={handleClick}
     />

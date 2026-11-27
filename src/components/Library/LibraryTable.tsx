@@ -11,6 +11,7 @@ import { useVirtual } from 'react-virtual';
 import { useStore } from '../../store';
 import { Track } from '../../types';
 import StemView from '../Waveform/StemView';
+import { getAudioEngine } from '../../audio/webAudioEngine';
 
 const ipc = (window as any).electron;
 
@@ -59,8 +60,8 @@ const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, track, onClose, onFindS
       {item('Find Similar', '🔍', () => onFindSimilar(track))}
       {item('Separate Stems', '⚡', () => { (LibraryTable as any).__openStems?.(track.track_id); })}
       <div className="h-px bg-white/5 my-1" />
-      {item('Load to Deck A', '🅐', () => ipc.invoke('mixer:load-track', { deck: 'A', trackId: track.track_id }))}
-      {item('Load to Deck B', '🅑', () => ipc.invoke('mixer:load-track', { deck: 'B', trackId: track.track_id }))}
+      {item('Load to Deck A', '🅐', () => getAudioEngine().loadTrack('A', track.track_id))}
+      {item('Load to Deck B', '🅑', () => getAudioEngine().loadTrack('B', track.track_id))}
       <div className="h-px bg-white/5 my-1" />
       {item('Analyze Track', '⚡', () => ipc.invoke('analysis:analyze-track', track.track_id))}
       {item('Write Tags to File', '🏷', () => ipc.invoke('tracks:write-tags', track.track_id))}
@@ -118,7 +119,7 @@ const SimilarDrawer: React.FC<SimilarDrawerProps> = ({ sourceTrack, onClose }) =
           results.map((t, i) => (
             <div key={t.track_id}
               className="flex items-center gap-3 px-4 py-2.5 border-b border-white/[0.03] hover:bg-white/5 group cursor-pointer"
-              onDoubleClick={() => ipc.invoke('mixer:load-track', { deck: 'A', trackId: t.track_id })}>
+              onDoubleClick={() => getAudioEngine().loadTrack('A', t.track_id)}>
               <div className="text-xs font-mono text-text-muted w-4 shrink-0">{i + 1}</div>
               <div className="flex-1 min-w-0">
                 <div className="text-sm font-medium truncate group-hover:text-white transition">{t.title}</div>
@@ -133,12 +134,12 @@ const SimilarDrawer: React.FC<SimilarDrawerProps> = ({ sourceTrack, onClose }) =
               <div className="hidden group-hover:flex gap-1 shrink-0">
                 <button
                   title="Load to Deck A"
-                  onClick={() => ipc.invoke('mixer:load-track', { deck: 'A', trackId: t.track_id })}
+                  onClick={() => getAudioEngine().loadTrack('A', t.track_id)}
                   className="text-[10px] px-1.5 py-0.5 rounded bg-accent/20 text-accent hover:bg-accent/40 transition font-bold"
                 >A</button>
                 <button
                   title="Load to Deck B"
-                  onClick={() => ipc.invoke('mixer:load-track', { deck: 'B', trackId: t.track_id })}
+                  onClick={() => getAudioEngine().loadTrack('B', t.track_id)}
                   className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-400 hover:bg-cyan-500/40 transition font-bold"
                 >B</button>
               </div>

@@ -23,17 +23,14 @@ const IconSettings = () => (
 );
 
 const App: React.FC = () => {
-  const { activeRoute, setActiveRoute, setMixerState } = useStore();
+  // Granular selectors: App must not re-render on unrelated store changes.
+  const activeRoute = useStore(s => s.activeRoute);
+  const setActiveRoute = useStore(s => s.setActiveRoute);
 
+  // Transport state lives in the renderer's Web Audio engine (src/audio),
+  // clocked by the audio hardware; nothing here polls the main process.
   useEffect(() => {
     console.log('[REACT DOM] App component mounted successfully. Active route:', activeRoute);
-    const interval = setInterval(async () => {
-      try {
-        const state = await (window as any).electron.invoke('mixer:get-state');
-        if (state) setMixerState(state);
-      } catch { /* Mixer not ready */ }
-    }, 1000);
-    return () => clearInterval(interval);
   }, []);
 
   const navItems = [
