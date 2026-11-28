@@ -12,10 +12,10 @@ import { Mixer } from './audio/mixer';
 import { DeviceManager } from './audio/devices';
 import { generateWaveform } from './audio/waveform';
 import { generateApiKey } from './security';
-import { exportM3U, exportRekordboxXml, exportSeratoXml, exportCsv, ExportCue, buildCueSheet, alignToHotCues } from './playlist/exporter';
+import { exportM3U, exportRekordboxXml, exportSeratoXml, exportCsv, ExportCue, buildCueSheet, clampTransitionMs } from './playlist/exporter';
 import { BatchItem, BatchKind, BatchRunner } from './database/batch';
 import { LibraryQuery } from './database/libraryQuery';
-import { renderMix, RenderFormat, RenderQuality } from './audio/render';
+import { renderMix, RenderFormat, RenderQuality, RenderTrack } from './audio/render';
 import { writeTags } from './database/tagger';
 import { SmartFolderRepository, SmartFolderRule } from './database/smartfolders';
 import { enrichTrack } from './database/musicbrainz';
@@ -452,23 +452,30 @@ function registerIpcHandlers(win: BrowserWindow) {
 
     if (canceled || !filePath) return { canceled: true };
 
-    // Mix points follow the hot cues (INTRO in, OUTRO downbeat out) when a track has them.
-    const renderTracks = await Promise.all(playlist.tracks.map(async pt => {
-      const cues = (await hotCues.getCues((pt.track as any).track_id)).filter(Boolean) as { slot: number; position_ms: number }[];
-      const aligned = alignToHotCues(pt, cues.length ? cues : null, pt.track.duration_ms);
+    // Beat-matched render: grid from the structure analysis, mix points from the hot cues
+    // (INTRO in, BEAT = end of the intro, OUTRO = transition start), sequencer points as fallback.
+    const renderTracks: RenderTrack[] = await Promise.all(playlist.tracks.map(async pt => {
+      const id = (pt.track as any).track_id as string;
+      const cues = (await hotCues.getCues(id)).filter(Boolean) as { slot: number; position_ms: number }[];
+      const structure = await hotCues.getStructure(id);
+      const at = (slot: number) => cues.find(c => c.slot === slot)?.position_ms;
+      const duration = structure?.duration_ms || pt.track.duration_ms;
+      const fallbackOut = pt.cue_out_ms - clampTransitionMs(pt.transition_duration_ms);
       return {
         file_path: (pt.track as any).file_path ?? '',
-        cue_in_ms: aligned.cue_in_ms,
-        cue_out_ms: aligned.cue_out_ms,
-        transition_type: pt.transition_type,
-        transition_duration_ms: pt.transition_duration_ms,
         title: pt.track.title,
         artist: pt.track.artist,
-        bpm: (pt.track as any).bpm ?? 128,
+        duration_ms: duration,
+        bpm: structure?.bpm || (pt.track as any).bpm || 0,
+        first_downbeat_ms: structure?.downbeats_ms?.find(d => d >= 0),
+        mix_in_ms: at(0) ?? pt.cue_in_ms,
+        mix_out_ms: at(7) ?? (fallbackOut > 0 ? fallbackOut : duration * 0.8),
+        beat_in_ms: at(1),
+        transition_ms: pt.transition_duration_ms,
       };
     }));
 
-    await renderMix({
+    const report = await renderMix({
       tracks: renderTracks,
       output_path: filePath,
       format,
@@ -481,11 +488,11 @@ function registerIpcHandlers(win: BrowserWindow) {
       },
     });
 
-    // Cue sheet next to the mix: one INDEX per track at its mix point.
+    // Cue sheet next to the mix: one INDEX per track where it takes over (its bass swap).
     const cuePath = filePath.replace(/\.[^.\\/]+$/, '') + '.cue';
-    try { fs.writeFileSync(cuePath, buildCueSheet(playlist.name, 'AI DJ', filePath, renderTracks), 'utf-8'); } catch (e) { console.warn('[Render] cue sheet not written:', e); }
+    try { fs.writeFileSync(cuePath, buildCueSheet(playlist.name, 'AI DJ', filePath, renderTracks, report.tracks.map(t => t.takeoverMs)), 'utf-8'); } catch (e) { console.warn('[Render] cue sheet not written:', e); }
     await db.audit('MIX_RENDER', playlistId, 'SUCCESS', `${format}:${filePath}`);
-    return { filePath, format, tracks: renderTracks.length, cueSheet: cuePath };
+    return { filePath, format, tracks: renderTracks.length, cueSheet: cuePath, report };
   });
 
   // ────────────── AUDIO SYSTEM ──────────────

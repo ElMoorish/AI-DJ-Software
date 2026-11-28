@@ -165,7 +165,12 @@ export function renderTimeline(tracks: RenderTimelineTrack[]): { startMs: number
 }
 
 /** CD cue sheet (MM:SS:FF, 75 frames/s) for a rendered mix, indexed at the mix points. */
-export function buildCueSheet(title: string, performer: string, audioFile: string, tracks: RenderTimelineTrack[]): string {
+export function buildCueSheet(
+    title: string, performer: string, audioFile: string,
+    tracks: { title: string; artist: string }[] | RenderTimelineTrack[],
+    /** Exact index positions (the renderer's report); otherwise computed with renderTimeline. */
+    indexMs?: number[],
+): string {
     const q = (s: string) => `"${String(s).replace(/"/g, "'")}"`;
     const ts = (ms: number) => {
         const frames = Math.round((Math.max(0, ms) / 1000) * 75);
@@ -173,10 +178,10 @@ export function buildCueSheet(title: string, performer: string, audioFile: strin
         return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}:${String(ff).padStart(2, '0')}`;
     };
     const ext = path.extname(audioFile).slice(1).toUpperCase();
-    const timeline = renderTimeline(tracks);
+    const at = indexMs ?? renderTimeline(tracks as RenderTimelineTrack[]).map(t => t.mixPointMs);
     const lines = [`PERFORMER ${q(performer)}`, `TITLE ${q(title)}`, `FILE ${q(path.basename(audioFile))} ${ext === 'MP3' ? 'MP3' : 'WAVE'}`];
     tracks.forEach((t, i) => {
-        lines.push(`  TRACK ${String(i + 1).padStart(2, '0')} AUDIO`, `    TITLE ${q(t.title)}`, `    PERFORMER ${q(t.artist)}`, `    INDEX 01 ${ts(timeline[i].mixPointMs)}`);
+        lines.push(`  TRACK ${String(i + 1).padStart(2, '0')} AUDIO`, `    TITLE ${q(t.title)}`, `    PERFORMER ${q(t.artist)}`, `    INDEX 01 ${ts(at[i] ?? 0)}`);
     });
     return lines.join('\r\n') + '\r\n';
 }
