@@ -80,11 +80,58 @@ available for listening.
   correct lag. Millisecond claims come only from the single-tap click-track control
   experiment.
 
+## Key lock
+
+Each deck has a **KEY** pill in its header. Key lock is on by default: outlined while idle
+at the original tempo, filled while it is correcting pitch. Click it for vinyl mode.
+
+- **How it works.** The deck's source still changes tempo by resampling (sample-accurate;
+  transport, loops and scheduling untouched), which also shifts the pitch by the rate
+  ratio. Signalsmith Stretch (MIT, WASM in an AudioWorklet, `src/audio/keyLock.ts`) then
+  shifts the pitch back by −12·log₂(rate) semitones. Every tempo change (SYNC, phase lock,
+  nudge, auto-mix) schedules the matching shift for the moment that audio leaves the
+  stretcher.
+- **Constant latency.** Both decks always pass through either the stretcher or a delay of
+  exactly the same length, so they stay aligned whether key lock is engaged or not, and
+  toggling it is a 30 ms crossfade between two time-aligned paths. The playhead display
+  subtracts the delay.
+- **Idle at the original tempo.** Within 0.1–0.3 % of the original tempo (with
+  hysteresis), the stretcher is bypassed, so original-tempo playback is bit-exact.
+- **Latency vs accuracy.** The latency equals the stretch block length. It's set to
+  **90 ms**, chosen by measurement on real music (log-spectrum alignment, checked against
+  a known +8 % shift: +133.2 cents expected, +133.2 / +133.6 measured):
+
+  | Block | Bass error (Brain Dance / Disco con Tutti) | Mids error |
+  |---|---|---|
+  | 60 ms | +40 / −20 cents | ≤ 1.3 c |
+  | **90 ms** | **+1.4 / +6.7 cents** | **≤ 0.5 c** |
+  | 120 ms (library default) | +10.5 / +5.3 cents | ≤ 0.6 c |
+
+  Only transport actions (play, cue, jump) are delayed by the 90 ms. EQ, faders and the
+  crossfader sit after the stretcher and respond immediately, and SYNC and auto-mix are
+  scheduled with the delay accounted for.
+- **Measured in the app** (ClickTrack 120 at +8 %, drop-free AudioWorklet recorder):
+
+  | | Key lock on | Key lock off |
+  |---|---|---|
+  | 220 Hz tone | **219.89 Hz (−0.8 c)** | 237.60 Hz (vinyl) |
+  | Tempo | 129.60 BPM exact | 129.60 BPM exact |
+  | Click timing jitter | **0.09 ms RMS** | 0.11 ms RMS |
+
+  Auto-mixing the click tracks with B pitch-corrected and A dry still aligns every click
+  within −2.8 to −4.25 ms, the same as without key lock, which confirms the two paths are
+  time-aligned.
+- **Bundling.** The library builds its worklet from function source, so Vite must not
+  lower its class fields: `optimizeDeps.exclude` plus `build.target: 'es2022'` in
+  `vite.config.ts`. Otherwise the worklet fails with `__publicField is not defined`.
+  Without WebAssembly or AudioWorklet, key lock is reported as unavailable and playback
+  works as before (vinyl, no added delay).
+- **Measurement note.** A `ScriptProcessorNode` recorder silently drops audio when the
+  page is busy (about 6,000 frames in 15 s), which squeezes the timeline. Absolute timing
+  is measured with a frame-stamped AudioWorklet recorder.
+
 ## Known limits
 
-- **No key lock.** Tempo matching changes pitch, like vinyl. Disco con Tutti synced from
-  115 to 124 BPM plays 7.8 % higher. Key lock needs real-time time-stretching, for example
-  in an AudioWorklet.
 - **Tempo after a mix.** The incoming track stays at the outgoing tempo after the blend
   (no tempo jump). Gliding back to its native tempo would be a later option.
 - **Tracker bias.** Each track carries a beat bias of a few ms from the tracker; between

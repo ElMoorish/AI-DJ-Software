@@ -2,7 +2,8 @@
  * In-memory PCM Web Audio engine (renderer process).
  *
  * Graph per deck:
- *   AudioBufferSourceNode → declick Gain → EQ low (shelf) → EQ mid (peak)
+ *   AudioBufferSourceNode → declick Gain → key lock (pitch shifter ∥ equal-latency delay)
+ *     → EQ low (shelf) → EQ mid (peak)
  *     → EQ high (shelf) → auto bass (shelf, for bass swaps) → channel fader Gain
  *     → crossfader Gain ─┐
  *                                                              ├→ master Gain → Analyser → destination
@@ -44,6 +45,9 @@ import {
   BeatGrid, TEMPO_MAX, TEMPO_MIN, TransitionPlan, barIndexAt, beatIndexAt, beatInBar, ctxAtPos,
   PllState, isUsableGrid, matchTempo, msAtBarIndex, msAtBeatIndex, planTransition, pllStep, regularizeGrid, wrapPhase,
 } from './sync';
+import {
+  PitchShifter, PitchShifterFactory, createSignalsmithShifter, keyLockEngaged, semitonesForRate,
+} from './keyLock';
 
 export type DeckId = 'A' | 'B';
 export type EqBand = 'low' | 'mid' | 'high';
@@ -74,6 +78,10 @@ export interface EngineDeckState extends Omit<DeckState, 'position_ms'> {
   tempo: number;
   sync: boolean;
   has_grid: boolean;
+  /** Key lock enabled for this deck (keeps the key when the tempo changes). */
+  key_lock: boolean;
+  /** The pitch-corrected path is currently audible (rate ≠ 1 and key lock on). */
+  key_lock_engaged: boolean;
 }
 
 export type JumpQuantize = 'auto' | 'beat' | 'bar' | 'off';
@@ -100,6 +108,10 @@ export interface EngineMasterState {
   base_latency_ms: number;
   output_latency_ms: number;
   auto_mix: AutoMixState | null;
+  /** Key lock could be initialised (WASM + AudioWorklet available). */
+  key_lock_available: boolean;
+  /** Constant delay added to every deck by the key-lock stage (ms). */
+  pipeline_latency_ms: number;
 }
 
 /** IPC surface used by the engine (injected for tests). */
@@ -114,6 +126,8 @@ export interface AudioEngineOptions {
   cacheBytes?: number;
   /** High-resolution clock for latency measurement. */
   now?: () => number;
+  /** Pitch shifter for key lock; null disables key lock. Defaults to Signalsmith Stretch in browsers. */
+  createPitchShifter?: PitchShifterFactory | null;
 }
 
 interface DeckChannel {
@@ -131,6 +145,14 @@ interface DeckChannel {
   eqHigh: BiquadFilterNode;
   /** Low shelf driven only by auto-mix bass swaps (user EQ stays untouched). */
   autoLow: BiquadFilterNode;
+  /** Key-lock stage: input, equal-latency dry path, shifted (wet) path. */
+  klIn: GainNode;
+  dryDelay: DelayNode;
+  dryGain: GainNode;
+  wetGain: GainNode;
+  shifter: PitchShifter | null;
+  keyLock: boolean;
+  klEngaged: boolean;
   fader: GainNode;
   xfade: GainNode;
 
@@ -184,6 +206,10 @@ const CURVE_POINTS = 128;
  * beat a few ms after the onset (≈4 ms measured on click tracks).
  */
 const PREROLL_SEC = 0.015;
+/** Crossfade between the dry and pitch-corrected paths (s). */
+const KEYLOCK_XFADE_SEC = 0.03;
+/** Give up waiting for the key-lock worklet after this long (s). */
+const KEYLOCK_INIT_TIMEOUT_MS = 4000;
 /** Fallback loop length when the track has no BPM yet. */
 const DEFAULT_LOOP_SEC = 2;
 /** Refuse absurd payloads before they reach the decoder. */
@@ -195,7 +221,7 @@ function emptySnapshot(deck: DeckId): EngineDeckState {
     is_playing: false, volume: 1, eq_low: 0, eq_mid: 0, eq_high: 0, cue_point_ms: 0,
     loop_start_ms: null, loop_end_ms: null, loop_active: false,
     load_status: 'empty', load_error: null, sample_rate: 0, playback_rate: 1,
-    tempo: 1, sync: false, has_grid: false,
+    tempo: 1, sync: false, has_grid: false, key_lock: true, key_lock_engaged: false,
   };
 }
 const EMPTY_DECK_SNAPSHOT: Record<DeckId, EngineDeckState> = { A: emptySnapshot('A'), B: emptySnapshot('B') };
@@ -230,6 +256,11 @@ export class AudioEngine {
   private autoMix: AutoMixState | null = null;
   private autoMixTimer: ReturnType<typeof setTimeout> | null = null;
   private pllTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly shifterFactory: PitchShifterFactory | null;
+  private keyLockReady: Promise<void> = Promise.resolve();
+  private keyLockAvailable = false;
+  /** Constant key-lock stage delay applied to every deck (s). */
+  private pipelineLatency = 0;
 
   private readonly listeners = new Set<() => void>();
   private readonly createContext: () => AudioContext;
@@ -244,6 +275,9 @@ export class AudioEngine {
     this.createContext = opts.createContext ?? (() => new AudioContext({ latencyHint: 'playback' }));
     this.ipcOverride = opts.ipc;
     this.clock = opts.now ?? (() => performance.now());
+    this.shifterFactory = opts.createPitchShifter !== undefined
+      ? opts.createPitchShifter
+      : (typeof AudioWorkletNode !== 'undefined' ? createSignalsmithShifter : null);
     this.cache = new PcmCache<AudioBuffer>(
       (id) => this.readTrackBytes(id),
       (bytes) => this.context().decodeAudioData(bytes),
@@ -350,6 +384,9 @@ export class AudioEngine {
     if (!ch.buffer || ch.playing) return;
     const ctx = this.context();
     if (ctx.state === 'suspended') await ctx.resume();
+    // The key-lock stage adds a fixed delay to every deck: make sure it is in
+    // place before anything starts, so timing never shifts mid-play.
+    await this.keyLockReady;
     if (ch.playing) return; // a concurrent play() won while we awaited
     let from = ch.pausedSec;
     if (from >= ch.buffer.duration - 1e-6) from = 0;
@@ -463,6 +500,14 @@ export class AudioEngine {
       : null;
     if (!ch.grid) ch.sync = false;
     if (!ch.grid) { ch.introMs = null; ch.outroMs = null; }
+    this.emitDeck(ch);
+  }
+
+  /** Key lock on/off for a deck (on by default). Toggling is a 30 ms crossfade, no timing change. */
+  setKeyLock(deck: DeckId, on: boolean): void {
+    const ch = this.channels()[deck];
+    ch.keyLock = on;
+    this.updateKeyLock(ch, this.context().currentTime, true);
     this.emitDeck(ch);
   }
 
@@ -597,6 +642,7 @@ export class AudioEngine {
     t.pllLastCtx = 0;
     t.rate = t.tempo;
     t.sync = true;
+    this.updateKeyLock(t, ctx.currentTime, true);
     const now = ctx.currentTime;
     const q = plan.beatSec / 8;
     t.autoLow.gain.cancelScheduledValues(now);
@@ -828,6 +874,7 @@ export class AudioEngine {
   }
 
   async dispose(): Promise<void> {
+    if (this.decks) for (const ch of Object.values(this.decks)) ch.shifter?.dispose();
     if (this.pllTimer) { clearInterval(this.pllTimer); this.pllTimer = null; }
     if (this.autoMixTimer) { clearTimeout(this.autoMixTimer); this.autoMixTimer = null; }
     this.autoMix = null;
@@ -869,10 +916,68 @@ export class AudioEngine {
     this.analyserBuf = new Float32Array(analyser.fftSize);
 
     this.decks = { A: this.buildChannel('A', ctx, master), B: this.buildChannel('B', ctx, master) };
+    this.keyLockReady = this.initKeyLock(ctx);
     this.applyCrossfader(false);
     this.masterSnapshot = this.buildMasterSnapshot();
     ctx.onstatechange = () => this.emitMaster();
     return ctx;
+  }
+
+  /**
+   * Creates one pitch shifter per deck and sets every dry path to the same
+   * latency. On failure (no WASM/AudioWorklet) key lock is simply unavailable.
+   */
+  private async initKeyLock(ctx: AudioContext): Promise<void> {
+    if (!this.shifterFactory || !this.decks) return;
+    const decks = this.decks;
+    try {
+      const timeout = new Promise<never>((_, rej) => setTimeout(() => rej(new Error('key lock init timed out')), KEYLOCK_INIT_TIMEOUT_MS));
+      const shifters = await Promise.race([Promise.all([this.shifterFactory(ctx), this.shifterFactory(ctx)]), timeout]);
+      if (this.ctx !== ctx) { shifters.forEach(s => s.dispose()); return; }
+      const latency = Math.max(...shifters.map(s => s.latencySec));
+      if (!(latency >= 0 && latency < 1)) throw new Error(`unexpected key lock latency ${latency}`);
+      (['A', 'B'] as const).forEach((id, i) => {
+        const ch = decks[id];
+        ch.shifter = shifters[i];
+        ch.klIn.connect(ch.shifter.input);
+        ch.shifter.output.connect(ch.wetGain);
+        // Pad the faster shifter too, so both decks have exactly the same delay.
+        ch.dryDelay.delayTime.value = latency;
+        ch.shifter.setSemitones(semitonesForRate(ch.rate), ctx.currentTime);
+      });
+      this.pipelineLatency = latency;
+      this.keyLockAvailable = true;
+      for (const ch of Object.values(decks)) this.updateKeyLock(ch, ctx.currentTime, true);
+    } catch (e) {
+      console.warn('[AudioEngine] Key lock unavailable:', e);
+      this.keyLockAvailable = false;
+    }
+    for (const ch of Object.values(decks)) ch.snapshot = this.buildDeckSnapshot(ch);
+    this.emitMaster();
+  }
+
+  /**
+   * Keeps the pitch correction in step with the deck's rate, for audio that
+   * leaves the shifter from `atCtx` + latency, and crossfades between the dry
+   * and shifted paths when key lock engages or releases.
+   */
+  private updateKeyLock(ch: DeckChannel, atCtx: number, immediate = false): void {
+    if (!ch.shifter || !this.ctx) return;
+    const L = this.pipelineLatency;
+    const now = this.ctx.currentTime;
+    const when = Math.max(now, atCtx) + L;
+    ch.shifter.setSemitones(semitonesForRate(ch.rate), when);
+    const engaged = keyLockEngaged(ch.keyLock, ch.rate, ch.klEngaged);
+    if (engaged === ch.klEngaged && !immediate) return;
+    const changed = engaged !== ch.klEngaged;
+    ch.klEngaged = engaged;
+    if (!changed) return;
+    const t0 = immediate ? now : Math.max(now, when - KEYLOCK_XFADE_SEC / 2);
+    for (const [g, target] of [[ch.wetGain, engaged ? 1 : 0], [ch.dryGain, engaged ? 0 : 1]] as const) {
+      g.gain.cancelScheduledValues(t0);
+      g.gain.setValueAtTime(g.gain.value, t0);
+      g.gain.linearRampToValueAtTime(target, t0 + KEYLOCK_XFADE_SEC);
+    }
   }
 
   private channels(): Record<DeckId, DeckChannel> {
@@ -893,12 +998,23 @@ export class AudioEngine {
     const eqLow = mk('low');
     const eqMid = mk('mid');
     const eqHigh = mk('high');
+    // Key-lock stage: dry path delayed by the shifter latency (set once the shifter exists).
+    const klIn = ctx.createGain();
+    const dryDelay = ctx.createDelay(1);
+    dryDelay.delayTime.value = 0;
+    const dryGain = ctx.createGain();
+    const wetGain = ctx.createGain();
+    wetGain.gain.value = 0;
+    klIn.connect(dryDelay);
+    dryDelay.connect(dryGain);
     const autoLow = ctx.createBiquadFilter();
     autoLow.type = 'lowshelf';
     autoLow.frequency.value = AUTO_LOW_HZ;
     autoLow.gain.value = 0;
     const fader = ctx.createGain();
     const xfade = ctx.createGain();
+    dryGain.connect(eqLow);
+    wetGain.connect(eqLow);
     eqLow.connect(eqMid);
     eqMid.connect(eqHigh);
     eqHigh.connect(autoLow);
@@ -909,6 +1025,7 @@ export class AudioEngine {
     const ch: DeckChannel = {
       id, meta: null, buffer: null, status: 'empty', error: null, loadToken: 0,
       source: null, sourceGain: null, eqLow, eqMid, eqHigh, autoLow, fader, xfade,
+      klIn, dryDelay, dryGain, wetGain, shifter: null, keyLock: true, klEngaged: false,
       playing: false, anchor: { contextTime: 0, positionSec: 0, rate: 1 }, prev: null,
       pausedSec: 0, cueSec: 0, loop: null, loopActive: false, rate: 1,
       tempo: 1, nudge: 1, pll: 1, tempoRatio: 1, sync: false, grid: null,
@@ -940,7 +1057,8 @@ export class AudioEngine {
   private audibleSec(ch: DeckChannel): number {
     if (!ch.buffer) return 0;
     if (!ch.playing) return ch.pausedSec;
-    const t = this.audibleContextTime();
+    // What reaches the speakers left the source one key-lock latency earlier.
+    const t = this.audibleContextTime() - this.pipelineLatency;
     if (ch.prev) {
       if (t < ch.anchor.contextTime) return positionAt(ch.prev.anchor, t, ch.prev.loop, ch.buffer.duration);
       ch.prev = null;
@@ -985,7 +1103,7 @@ export class AudioEngine {
     g.gain.setValueAtTime(0, when);
     g.gain.linearRampToValueAtTime(1, when + DECLICK_SEC);
     src.connect(g);
-    g.connect(ch.eqLow);
+    g.connect(ch.klIn);
 
     src.onended = () => {
       try { src.disconnect(); g.disconnect(); } catch { /* already gone */ }
@@ -1064,6 +1182,7 @@ export class AudioEngine {
       ch.anchor = { ...ch.anchor, rate: r };
     }
     ch.rate = r;
+    this.updateKeyLock(ch, now);
   }
 
   private other(deck: DeckId): DeckChannel {
@@ -1181,6 +1300,8 @@ export class AudioEngine {
       tempo: ch.tempo,
       sync: ch.sync,
       has_grid: !!ch.grid,
+      key_lock: ch.keyLock,
+      key_lock_engaged: ch.klEngaged,
     };
   }
 
@@ -1195,6 +1316,8 @@ export class AudioEngine {
       base_latency_ms: (ctx?.baseLatency ?? 0) * 1000,
       output_latency_ms: ((ctx as any)?.outputLatency ?? 0) * 1000,
       auto_mix: this.autoMix,
+      key_lock_available: this.keyLockAvailable,
+      pipeline_latency_ms: this.pipelineLatency * 1000,
     };
   }
 

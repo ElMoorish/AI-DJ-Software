@@ -243,10 +243,13 @@ Click: set at playhead, snapped to the beat · Alt+click: exact position`}
                 cursor: ready ? 'pointer' : 'default',
                 background: cue ? `${color}30` : 'transparent',
                 // Longhand only: mixing `border` with `borderBottom` breaks React re-renders.
+                // Longhand per side only: React warns when shorthands and longhands mix.
                 borderStyle: cue ? 'solid' : 'dashed',
-                borderColor: cue ? `${color}90` : 'rgba(255,255,255,0.12)',
+                borderTopColor: cue ? `${color}90` : 'rgba(255,255,255,0.12)',
+                borderLeftColor: cue ? `${color}90` : 'rgba(255,255,255,0.12)',
+                borderRightColor: cue ? `${color}90` : 'rgba(255,255,255,0.12)',
+                borderBottomColor: cue ? (cue.source === 'user' ? color : `${color}90`) : 'rgba(255,255,255,0.12)',
                 borderWidth: cue && cue.source === 'user' ? '1px 1px 2px 1px' : '1px',
-                borderBottomColor: cue && cue.source === 'user' ? color : undefined,
                 color: cue ? color : 'var(--text-muted)',
                 opacity: cue && cue.basis === 'phrase-grid' ? 0.75 : 1,
               }}
@@ -321,6 +324,7 @@ const DeckPanel = memo<{ deck: DeckId; containerWidth: number }>(({ deck, contai
   // Held nudge = temporary pitch bend on top of the tempo (SYNC keeps working).
   const nudge = (factor: number) => engine.nudge(deck, factor);
   const otherHasGrid = useDeckValue(deck === 'A' ? 'B' : 'A', s => s.has_grid);
+  const keyLockAvailable = useMasterState().key_lock_available;
   const [syncMsg, setSyncMsg] = useState<string | null>(null);
   const toggleSync = () => {
     const ok = engine.setSync(deck, !state.sync);
@@ -390,6 +394,24 @@ const DeckPanel = memo<{ deck: DeckId; containerWidth: number }>(({ deck, contai
                   opacity: !state.has_grid || !otherHasGrid ? 0.45 : 1,
                 }}
               >SYNC</button>
+              <button
+                onClick={() => engine.setKeyLock(deck, !state.key_lock)}
+                disabled={!keyLockAvailable}
+                title={!keyLockAvailable
+                  ? 'Key lock unavailable (needs WebAssembly + AudioWorklet)'
+                  : !state.key_lock ? 'Key lock off: tempo changes shift the pitch (vinyl). Click to keep the key.'
+                    : state.key_lock_engaged ? `Key lock: correcting ${(-12 * Math.log2(state.playback_rate)).toFixed(2)} semitones so the key stays put`
+                      : 'Key lock on (idle at the original tempo). Click for vinyl mode.'}
+                style={{
+                  padding: '1px 6px', borderRadius: 4, fontSize: 9, fontWeight: 800, letterSpacing: '0.06em',
+                  cursor: keyLockAvailable ? 'pointer' : 'default',
+                  background: state.key_lock && state.key_lock_engaged ? accentColor : 'transparent',
+                  color: state.key_lock && state.key_lock_engaged ? '#0a0a0f' : state.key_lock ? accentColor : 'var(--text-muted)',
+                  borderStyle: 'solid', borderWidth: 1,
+                  borderColor: state.key_lock ? accentColor : 'rgba(255,255,255,0.15)',
+                  opacity: keyLockAvailable ? 1 : 0.45,
+                }}
+              >KEY</button>
               {state.key_camelot && (
                 <div style={{
                   padding: '2px 6px', borderRadius: 4, background: `${accentColor}20`,

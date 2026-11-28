@@ -52,6 +52,19 @@ class FakeNode {
 
 export class FakeGain extends FakeNode { gain = new FakeParam(1); }
 
+export class FakeDelay extends FakeNode { delayTime = new FakeParam(0); }
+
+/** Stand-in for the Signalsmith key-lock shifter: records scheduled semitone shifts. */
+export class FakeShifter {
+  input = new FakeGain();
+  output = this.input;
+  semitones: { st: number; at: number }[] = [];
+  disposed = false;
+  constructor(readonly latencySec = 0.05) { }
+  setSemitones(st: number, at: number) { this.semitones.push({ st, at }); }
+  dispose() { this.disposed = true; }
+}
+
 export class FakeBiquad extends FakeNode {
   type = 'peaking';
   frequency = new FakeParam(350);
@@ -105,6 +118,7 @@ export class FakeAudioContext {
   decodeDurationSec = 180;
 
   createGain() { return new FakeGain(); }
+  createDelay(_max?: number) { return new FakeDelay(); }
   createBiquadFilter() { return new FakeBiquad(); }
   createAnalyser() { return new FakeAnalyser(); }
   createBufferSource() { const s = new FakeBufferSource(); this.sources.push(s); return s; }

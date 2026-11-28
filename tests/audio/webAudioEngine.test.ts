@@ -31,7 +31,10 @@ function loadFake(engine: AudioEngine, sec = 180, sr = 44100) {
 function chainFrom(ctx: FakeAudioContext) {
   const src = ctx.sources[0];
   const declick = src.outputs[0] as FakeGain;
-  const low = declick.outputs[0] as FakeBiquad;
+  const klIn = declick.outputs[0] as FakeGain;               // key-lock stage: dry path first
+  const dryDelay = klIn.outputs[0] as any;
+  const dryGain = dryDelay.outputs[0] as FakeGain;
+  const low = dryGain.outputs[0] as FakeBiquad;
   const mid = low.outputs[0] as FakeBiquad;
   const high = mid.outputs[0] as FakeBiquad;
   const autoLow = high.outputs[0] as FakeBiquad;
