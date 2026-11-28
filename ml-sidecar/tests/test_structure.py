@@ -267,3 +267,46 @@ def test_regularize_constant_tempo_keeps_a_real_tempo_change():
     beats = np.r_[a, b]
     out, regular, _, _ = structure.regularize_constant_tempo(beats, 70.0)
     assert not regular and np.array_equal(out, beats)
+
+
+# ─── Kick grid lock ─────────────────────────────────────────────────
+
+def _kick_track(bpm: float, offset_s: float, seconds: float = 90.0, sr: int = 22050) -> np.ndarray:
+    """A four-on-the-floor kick (2 ms attack, 55 Hz) whose attacks start at offset_s."""
+    y = np.zeros(int(seconds * sr))
+    k = np.arange(int(0.25 * sr))
+    kick = np.sin(2 * np.pi * 55 * k / sr) * np.minimum(1.0, k / (0.002 * sr)) * np.exp(-k / (0.06 * sr))
+    t = offset_s
+    while t < seconds - 0.3:
+        i = int(round(t * sr)); y[i:i + len(kick)] += kick; t += 60.0 / bpm
+    return y
+
+
+def test_kick_lock_recovers_tempo_and_attack():
+    sr = 22050
+    y = _kick_track(126.0, 0.040)
+    # Tracker grid: 0.6 BPM fast and on the wrong phase.
+    tracked = np.arange(0.0, 89.0, 60.0 / 126.6)
+    lock = structure.lock_kick_grid(y, sr, tracked, len(y) / sr)
+    assert lock is not None
+    assert abs(lock["bpm"] - 126.0) < 0.01
+    beats = lock["beats_s"]
+    period = 60.0 / 126.0
+    # Grid lines on the attacks (40 ms + k·period), within a few ms, over the whole track.
+    err = (beats - 0.040 + period / 2) % period - period / 2
+    assert np.max(np.abs(err)) < 0.004
+    assert beats[0] >= 0 and beats[0] < period
+
+
+def test_kick_lock_moves_grid_up_to_half_a_beat():
+    sr = 22050
+    y = _kick_track(128.0, 0.200)                         # kicks 200 ms after the tracker's beats
+    lock = structure.lock_kick_grid(y, sr, np.arange(0.0, 89.0, 60.0 / 128.0), len(y) / sr)
+    assert lock is not None and abs(lock["shift_ms"] - 200.0) < 4
+
+
+def test_kick_lock_declines_without_a_kick():
+    sr = 22050
+    rng = np.random.default_rng(0)
+    y = 0.1 * rng.standard_normal(int(60 * sr))
+    assert structure.lock_kick_grid(y, sr, np.arange(0.0, 59.0, 0.5), 60.0) is None

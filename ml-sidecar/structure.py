@@ -213,6 +213,147 @@ def regularize_constant_tempo(beats_s: np.ndarray, duration_s: float) -> tuple[n
     return icpt + slope * np.arange(k0, k1 + 1), True, rms, outliers
 
 
+# ─── Kick grid lock ─────────────────────────────────────────────────
+# Trackers place beats to ~±20 ms and their tempo can be off by a BPM or more
+# (seen: 128.93 for a 128.000 track, 128.2 for 130.000). For four-on-the-floor
+# music the kick itself is the reference: fold its envelope at candidate tempos,
+# keep the sharpest, and put the grid line on the kick's attack.
+
+KICK_LP_HZ = 120.0
+KICK_TEMPO_SEARCH_BPM = 3.0
+KICK_WINDOW_S = 20.0
+KICK_CLEAR_SHARPNESS = 1.8      # a 20 s fold this sharp has a clear kick
+KICK_MIN_AGREEMENT = 0.7        # share of clear windows that must agree on the phase
+KICK_TEMPO_GAIN_MIN = 1.05      # a refined tempo must fold this much sharper
+FOLD_BINS = 200
+
+
+def kick_envelopes(y: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, float]:
+    """Kick-band (< 120 Hz, zero-phase) level in ~1 ms frames, and its rise (onset)."""
+    from scipy.signal import butter, sosfiltfilt
+    sos = butter(4, KICK_LP_HZ, "low", fs=sr, output="sos")
+    lo = np.abs(sosfiltfilt(sos, y.astype(np.float64)))
+    hop = max(1, int(round(sr / 1000)))
+    n = len(lo) // hop
+    level = lo[: n * hop].reshape(n, hop).mean(axis=1)
+    # 10 ms centred smoothing: cancels the ~100 Hz ripple of a rectified 50–60 Hz kick
+    # (which would stop the half-rise search early) without delaying the attack.
+    level = np.convolve(level, np.ones(10) / 10, mode="same")
+    onset = np.maximum(0.0, np.diff(level, prepend=level[:1]))
+    return level, onset, hop / sr * 1000.0
+
+
+def fold(env: np.ndarray, frame_ms: float, beat_ms: float, origin_ms: float, lo: int = 0, hi: Optional[int] = None) -> np.ndarray:
+    """Envelope summed by phase within the beat (FOLD_BINS bins, phase 0 = origin_ms), circularly smoothed."""
+    hi = len(env) if hi is None else min(hi, len(env))
+    k = np.arange(lo, hi)
+    ph = ((k * frame_ms - origin_ms) % beat_ms) / beat_ms
+    h = np.bincount(np.minimum(FOLD_BINS - 1, (ph * FOLD_BINS).astype(int)), weights=env[lo:hi], minlength=FOLD_BINS)
+    return sum(np.roll(h, s) for s in (-2, -1, 0, 1, 2))
+
+
+def _sharpness(h: np.ndarray) -> float:
+    m = float(h.mean())
+    return float(h.max()) / m if m > 0 else 0.0
+
+
+def _peak_ms(h: np.ndarray, beat_ms: float) -> float:
+    """Peak phase in ms within (−beat/2, beat/2], parabolic-interpolated."""
+    i = int(np.argmax(h))
+    y0, y1, y2 = h[i - 1], h[i], h[(i + 1) % FOLD_BINS]
+    d = y0 - 2 * y1 + y2
+    frac = 0.5 * (y0 - y2) / d if d < 0 else 0.0
+    ph = (i + 0.5 + frac) / FOLD_BINS
+    return (ph - 1 if ph > 0.5 else ph) * beat_ms
+
+
+def _attack_ms(h: np.ndarray, near_ms: float, beat_ms: float) -> float:
+    """Half-rise point of the folded kick level before its peak near `near_ms`."""
+    c = int(round((near_ms / beat_ms) * FOLD_BINS - 0.5)) % FOLD_BINS
+    win = [(c + j) % FOLD_BINS for j in range(-FOLD_BINS // 8, FOLD_BINS // 8 + 1)]
+    pk = max(win, key=lambda i: h[i])
+    back = [(pk - j) % FOLD_BINS for j in range(0, FOLD_BINS // 2)]
+    floor_ = min(h[i] for i in back)
+    half = floor_ + 0.5 * (h[pk] - floor_)
+    for j, i in enumerate(back):
+        if h[i] < half:
+            prev = back[j - 1]
+            frac = (h[prev] - half) / max(1e-12, h[prev] - h[i])     # linear between the two bins
+            ph = (prev - frac + 0.5) / FOLD_BINS
+            ph = ph % 1.0
+            return (ph - 1 if ph > 0.5 else ph) * beat_ms
+    return near_ms
+
+
+def lock_kick_grid(y: np.ndarray, sr: int, beats_s: np.ndarray, duration_s: float) -> Optional[dict]:
+    """Constant grid on the kick: refined tempo (±3 BPM) and the kick attack as beat phase.
+
+    Returns None when the track has no clear, steady kick (the tracker's grid is kept).
+    """
+    b = np.asarray(beats_s, float)
+    if len(b) < 16:
+        return None
+    period0 = float(np.median(np.diff(b)))
+    if period0 <= 0:
+        return None
+    bpm0 = 60.0 / period0
+    level, onset, frame_ms = kick_envelopes(y, sr)
+    origin = float(b[0]) * 1000.0
+
+    def sharp(bpm: float) -> float:
+        return _sharpness(fold(onset, frame_ms, 60_000.0 / bpm, origin))
+
+    best_bpm, best = bpm0, sharp(bpm0)
+    grid_sharp = best
+    for cand in np.arange(bpm0 - KICK_TEMPO_SEARCH_BPM, bpm0 + KICK_TEMPO_SEARCH_BPM + 1e-9, 0.05):
+        v = sharp(float(cand))
+        if v > best:
+            best_bpm, best = float(cand), v
+    for cand in np.arange(best_bpm - 0.05, best_bpm + 0.05 + 1e-9, 0.005):
+        v = sharp(float(cand))
+        if v > best:
+            best_bpm, best = float(cand), v
+    bpm = best_bpm if best >= grid_sharp * KICK_TEMPO_GAIN_MIN else bpm0
+    beat_ms = 60_000.0 / bpm
+
+    # Clear-kick windows vote for a phase; the majority (±1/8 beat) wins.
+    win = int(round(KICK_WINDOW_S * 1000 / frame_ms))
+    votes = []
+    for lo in range(0, max(0, len(onset) - win) + 1, max(1, win // 2)):
+        h = fold(onset, frame_ms, beat_ms, origin, lo, lo + win)
+        s = _sharpness(h)
+        if s >= KICK_CLEAR_SHARPNESS:
+            votes.append((_peak_ms(h, beat_ms), s, lo))
+    if len(votes) < 3:
+        return None
+
+    def dist(a: float, c: float) -> float:
+        d = abs(a - c) % beat_ms
+        return min(d, beat_ms - d)
+
+    tol = beat_ms / 8
+    centre = max(votes, key=lambda v: sum(u[1] for u in votes if dist(u[0], v[0]) <= tol))[0]
+    inliers = [v for v in votes if dist(v[0], centre) <= tol]
+    agreement = sum(v[1] for v in inliers) / sum(v[1] for v in votes)
+    if len(inliers) < 3 or agreement < KICK_MIN_AGREEMENT:
+        return None
+    a = np.array([2 * np.pi * v[0] / beat_ms for v in inliers]); w = np.array([v[1] for v in inliers])
+    peak = float(np.arctan2((w * np.sin(a)).sum(), (w * np.cos(a)).sum()) / (2 * np.pi) * beat_ms)
+    # The attack, from the kick level folded over the agreeing windows only.
+    hl = sum(fold(level, frame_ms, beat_ms, origin, v[2], v[2] + win) for v in inliers)
+    attack = _attack_ms(hl, peak, beat_ms)
+
+    t0 = (origin + attack) / 1000.0
+    step = beat_ms / 1000.0
+    k0 = int(np.ceil(-t0 / step - 1e-9))
+    k1 = int(np.floor((duration_s - t0) / step))
+    return {
+        "beats_s": t0 + step * np.arange(k0, k1 + 1),
+        "bpm_from": round(bpm0, 3), "bpm": round(bpm, 3),
+        "shift_ms": round(attack, 1), "agreement": round(agreement, 2), "sharpness": round(best, 2),
+    }
+
+
 def regularize_downbeats(beats_s: np.ndarray, downbeats_s: np.ndarray, meter: int = 4, tol: float = 0.07) -> np.ndarray:
     """A steady bar grid: every `meter`-th beat, at the phase most detected
     downbeats agree with. Falls back to phase 0 when there are no votes."""
@@ -392,7 +533,15 @@ def track_beats(y: np.ndarray, sr: int, progress: Progress = _noop) -> dict:
     if regular:
         notes.append(f"constant-tempo grid (rms {rms * 1000:.1f} ms, {outliers} tracker outliers replaced)")
     raw_downbeats = 0 if downbeats is None else len(downbeats)
-    downbeats = regularize_downbeats(beats, downbeats if downbeats is not None else [])
+    lock = None if os.environ.get("AIDJ_DISABLE_KICK_LOCK") == "1" else lock_kick_grid(y, sr, beats, len(y) / sr)
+    if lock is not None:
+        # The bar phase follows the tracker's downbeats onto the new grid (the shift can reach half a beat).
+        beats = lock["beats_s"]
+        downbeats = regularize_downbeats(beats, downbeats if downbeats is not None else [], tol=30.0 / lock["bpm"])
+        notes.append(f"kick grid lock: {lock['bpm_from']} -> {lock['bpm']} BPM, phase {lock['shift_ms']:+.1f} ms "
+                     f"(agreement {lock['agreement']}, sharpness {lock['sharpness']})")
+    else:
+        downbeats = regularize_downbeats(beats, downbeats if downbeats is not None else [])
 
     return {
         "beats_ms": [round(float(t) * 1000, 2) for t in beats],
