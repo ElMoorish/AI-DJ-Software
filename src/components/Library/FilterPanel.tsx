@@ -1,216 +1,189 @@
-import React, { useState } from 'react';
+import React, { memo, useEffect, useState } from 'react';
 
-const GENRES = ['House', 'Techno', 'Hip-Hop', 'Drum & Bass', 'Ambient', 'Trance', 'Jungle', 'Garage'];
-
-interface FilterState {
-  genres: string[];
-  bpmMin: number;
-  bpmMax: number;
-  energyMin: number;
-  energyMax: number;
+/** Mirrors src-electron/database/libraryQuery.ts (the renderer cannot import main-process code). */
+export interface LibraryQuery {
+  search?: string;
+  genres?: string[];
+  keys?: string[];
+  bpmMin?: number | null;
+  bpmMax?: number | null;
+  energyMin?: number | null;
+  energyMax?: number | null;
+  limit?: number;
 }
 
-interface FilterPanelProps {
-  onApply?: (filters: FilterState) => void;
+export interface Facet { value: string; count: number }
+
+export interface LibraryFacets {
+  total: number;
+  matched: number;
+  genres: Facet[];
+  keys: Facet[];
+  bpm: { min: number; max: number } | null;
+  energy: { min: number; max: number } | null;
 }
 
-const FilterPanel: React.FC<FilterPanelProps> = ({ onApply }) => {
-  const [filters, setFilters] = useState<FilterState>({
-    genres: [],
-    bpmMin: 60,
-    bpmMax: 200,
-    energyMin: 0,
-    energyMax: 10,
-  });
+export const EMPTY_QUERY: LibraryQuery = { search: '', genres: [], keys: [], bpmMin: null, bpmMax: null, energyMin: null, energyMax: null };
 
-  const toggleGenre = (genre: string) => {
-    setFilters(prev => ({
-      ...prev,
-      genres: prev.genres.includes(genre)
-        ? prev.genres.filter(g => g !== genre)
-        : [...prev.genres, genre],
-    }));
+export const isFiltered = (q: LibraryQuery) =>
+  !!(q.search?.trim() || q.genres?.length || q.keys?.length || q.bpmMin != null || q.bpmMax != null || q.energyMin != null || q.energyMax != null);
+
+interface Props {
+  query: LibraryQuery;
+  facets: LibraryFacets | null;
+  onChange: (q: LibraryQuery) => void;
+}
+
+const sectionTitle: React.CSSProperties = { fontSize: 10, fontWeight: 700, letterSpacing: '0.12em', textTransform: 'uppercase', color: 'var(--text-muted)', marginBottom: 8 };
+const numInput: React.CSSProperties = {
+  width: '100%', padding: '5px 8px', background: 'rgba(255,255,255,0.04)', border: '1px solid var(--border)',
+  borderRadius: 6, color: 'var(--text-primary)', fontSize: 12, fontFamily: 'JetBrains Mono, monospace',
+};
+
+/** Two-handle range slider (two overlaid native ranges). */
+const DualRange: React.FC<{ min: number; max: number; step: number; lo: number; hi: number; onChange: (lo: number, hi: number) => void; label: string }> =
+  ({ min, max, step, lo, hi, onChange, label }) => {
+    const pct = (v: number) => ((v - min) / Math.max(1e-9, max - min)) * 100;
+    return (
+      <div style={{ position: 'relative', height: 20 }} aria-label={label}>
+        <div style={{ position: 'absolute', top: 9, left: 0, right: 0, height: 3, borderRadius: 2, background: 'rgba(255,255,255,0.08)' }} />
+        <div style={{ position: 'absolute', top: 9, height: 3, borderRadius: 2, background: 'var(--accent)', left: `${pct(lo)}%`, width: `${Math.max(0, pct(hi) - pct(lo))}%` }} />
+        {(['lo', 'hi'] as const).map(which => (
+          <input key={which} type="range" min={min} max={max} step={step} value={which === 'lo' ? lo : hi}
+            aria-label={`${label} ${which === 'lo' ? 'minimum' : 'maximum'}`}
+            onChange={e => {
+              const v = Number(e.target.value);
+              if (which === 'lo') onChange(Math.min(v, hi), hi); else onChange(lo, Math.max(v, lo));
+            }}
+            className="dual-range"
+            style={{ position: 'absolute', inset: 0, width: '100%', background: 'transparent', pointerEvents: 'none', appearance: 'none', WebkitAppearance: 'none' }} />
+        ))}
+      </div>
+    );
   };
 
-  const hasFilters = filters.genres.length > 0 || filters.bpmMin > 60 || filters.bpmMax < 200;
+/**
+ * Library filters driven by the database: only genres and keys that exist,
+ * with live counts that honour the other active filters; BPM bounds from the
+ * analysed tracks; changes apply instantly.
+ */
+const FilterPanel: React.FC<Props> = ({ query, facets, onChange }) => {
+  const set = (patch: Partial<LibraryQuery>) => onChange({ ...query, ...patch });
+  const toggle = (field: 'genres' | 'keys', v: string) => {
+    const cur = query[field] ?? [];
+    set({ [field]: cur.includes(v) ? cur.filter(x => x !== v) : [...cur, v] } as Partial<LibraryQuery>);
+  };
+  // Local text for the BPM inputs so typing "1" on the way to "124" doesn't filter everything out.
+  const [bpmText, setBpmText] = useState<[string, string]>(['', '']);
+  const bpm = facets?.bpm;
+  useEffect(() => { setBpmText([query.bpmMin != null ? String(query.bpmMin) : '', query.bpmMax != null ? String(query.bpmMax) : '']); }, [query.bpmMin, query.bpmMax]);
+  const commitBpm = () => {
+    const parse = (s: string) => (s.trim() === '' || !Number.isFinite(Number(s)) ? null : Number(s));
+    set({ bpmMin: parse(bpmText[0]), bpmMax: parse(bpmText[1]) });
+  };
+  const selectedGenres = new Set(query.genres ?? []);
+  const selectedKeys = new Set(query.keys ?? []);
+  // Keep selected values visible even when the other filters leave them at 0.
+  const genreList = [...(facets?.genres ?? [])];
+  for (const g of selectedGenres) if (!genreList.some(f => f.value === g)) genreList.push({ value: g, count: 0 });
 
   return (
-    <div style={{ padding: '12px 0', display: 'flex', flexDirection: 'column', gap: 0 }}>
-      {/* Header */}
-      <div style={{
-        padding: '0 16px 12px',
-        borderBottom: '1px solid var(--border)',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-      }}>
-        <span style={{ fontSize: 10, fontWeight: 700, letterSpacing: '0.12em', textTransform: 'uppercase', color: 'var(--text-muted)' }}>
-          Filters
-        </span>
-        {hasFilters && (
-          <button
-            onClick={() => setFilters({ genres: [], bpmMin: 60, bpmMax: 200, energyMin: 0, energyMax: 10 })}
-            style={{ fontSize: 10, color: 'var(--accent)', cursor: 'pointer', background: 'none', border: 'none', fontWeight: 600 }}
-          >
+    <div style={{ padding: '12px 0', display: 'flex', flexDirection: 'column' }}>
+      <div style={{ padding: '0 16px 12px', borderBottom: '1px solid var(--border)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+        <span style={{ fontSize: 10, fontWeight: 700, letterSpacing: '0.12em', textTransform: 'uppercase', color: 'var(--text-muted)' }}>Filters</span>
+        {isFiltered(query) && (
+          <button onClick={() => onChange({ ...EMPTY_QUERY })}
+            style={{ fontSize: 10, color: 'var(--accent)', cursor: 'pointer', background: 'none', border: 'none', fontWeight: 600 }}>
             Clear
           </button>
         )}
       </div>
 
-      {/* Genre section */}
+      <div style={{ padding: '10px 16px 0', fontSize: 11, color: 'var(--text-secondary)' }} aria-live="polite">
+        {facets ? <><b style={{ color: 'var(--text-primary)' }}>{facets.matched}</b> of {facets.total} tracks</> : 'Loading…'}
+      </div>
+
+      {/* Genre (from the database) */}
       <div style={{ padding: '14px 16px', borderBottom: '1px solid var(--border)' }}>
-        <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: '0.1em', textTransform: 'uppercase', color: 'var(--text-muted)', marginBottom: 10 }}>
-          Genre
-        </div>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-          {GENRES.map(genre => {
-            const active = filters.genres.includes(genre);
-            return (
-              <label
-                key={genre}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  padding: '5px 8px',
-                  borderRadius: 7,
-                  cursor: 'pointer',
-                  background: active ? 'var(--accent-dim)' : 'transparent',
-                  transition: 'background 0.1s ease',
-                }}
-              >
-                {/* Custom checkbox */}
-                <div
-                  onClick={() => toggleGenre(genre)}
+        <div style={sectionTitle}>Genre</div>
+        {genreList.length === 0 ? (
+          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>No genres yet: analyse tracks to classify them.</div>
+        ) : (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+            {genreList.map(g => {
+              const on = selectedGenres.has(g.value);
+              return (
+                <button key={g.value} onClick={() => toggle('genres', g.value)} aria-pressed={on}
+                  title={`${g.count} track${g.count === 1 ? '' : 's'}${on ? ' · click to remove' : ''}`}
                   style={{
-                    width: 14,
-                    height: 14,
-                    borderRadius: 4,
-                    border: `1.5px solid ${active ? 'var(--accent)' : 'rgba(255,255,255,0.15)'}`,
-                    background: active ? 'var(--accent)' : 'transparent',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    flexShrink: 0,
-                    transition: 'all 0.12s ease',
-                  }}
-                >
-                  {active && (
-                    <svg width="9" height="9" viewBox="0 0 12 12" fill="none">
-                      <path d="M2 6l3 3 5-5" stroke="white" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-                    </svg>
-                  )}
-                </div>
-                <span style={{ fontSize: 12, color: active ? 'var(--accent)' : 'var(--text-secondary)', fontWeight: active ? 600 : 400, transition: 'color 0.1s' }}>
-                  {genre}
-                </span>
-              </label>
-            );
-          })}
-        </div>
+                    display: 'flex', alignItems: 'center', gap: 5, padding: '3px 8px', borderRadius: 100, fontSize: 11, cursor: 'pointer',
+                    background: on ? 'rgba(124,109,255,0.22)' : 'rgba(255,255,255,0.04)',
+                    borderStyle: 'solid', borderWidth: 1, borderColor: on ? 'var(--accent)' : 'var(--border)',
+                    color: on ? 'var(--text-primary)' : g.count === 0 ? 'var(--text-muted)' : 'var(--text-secondary)',
+                  }}>
+                  {g.value}
+                  <span style={{ fontSize: 10, fontFamily: 'JetBrains Mono, monospace', color: 'var(--text-muted)' }}>{g.count}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
-      {/* BPM Range */}
+      {/* BPM (bounds from the library) */}
       <div style={{ padding: '14px 16px', borderBottom: '1px solid var(--border)' }}>
-        <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: '0.1em', textTransform: 'uppercase', color: 'var(--text-muted)', marginBottom: 10 }}>
-          BPM Range
-        </div>
-        <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
-          <div style={{ flex: 1 }}>
-            <div style={{ fontSize: 9, color: 'var(--text-muted)', marginBottom: 4, fontWeight: 600 }}>MIN</div>
-            <input
-              type="number"
-              value={filters.bpmMin}
-              onChange={e => setFilters(prev => ({ ...prev, bpmMin: Math.min(Number(e.target.value), prev.bpmMax - 5) }))}
-              min={60} max={200}
-              className="search-input"
-              style={{ width: '100%', padding: '5px 8px', textAlign: 'center', fontFamily: 'JetBrains Mono, monospace', fontSize: 12 }}
-            />
-          </div>
-          <div style={{ display: 'flex', alignItems: 'flex-end', paddingBottom: 6, color: 'var(--text-muted)', fontSize: 12 }}>—</div>
-          <div style={{ flex: 1 }}>
-            <div style={{ fontSize: 9, color: 'var(--text-muted)', marginBottom: 4, fontWeight: 600 }}>MAX</div>
-            <input
-              type="number"
-              value={filters.bpmMax}
-              onChange={e => setFilters(prev => ({ ...prev, bpmMax: Math.max(Number(e.target.value), prev.bpmMin + 5) }))}
-              min={60} max={200}
-              className="search-input"
-              style={{ width: '100%', padding: '5px 8px', textAlign: 'center', fontFamily: 'JetBrains Mono, monospace', fontSize: 12 }}
-            />
+        <div style={sectionTitle}>BPM {bpm && <span style={{ textTransform: 'none', letterSpacing: 0, fontWeight: 500 }}>· library {bpm.min}–{bpm.max}</span>}</div>
+        {bpm ? (
+          <>
+            <DualRange label="BPM" min={bpm.min} max={bpm.max} step={1}
+              lo={query.bpmMin ?? bpm.min} hi={query.bpmMax ?? bpm.max}
+              onChange={(lo, hi) => set({ bpmMin: lo <= bpm.min ? null : lo, bpmMax: hi >= bpm.max ? null : hi })} />
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 8 }}>
+              <input aria-label="Minimum BPM" placeholder={String(bpm.min)} style={numInput} value={bpmText[0]} inputMode="decimal"
+                onChange={e => setBpmText([e.target.value, bpmText[1]])} onBlur={commitBpm} onKeyDown={e => e.key === 'Enter' && commitBpm()} />
+              <span style={{ color: 'var(--text-muted)' }}>–</span>
+              <input aria-label="Maximum BPM" placeholder={String(bpm.max)} style={numInput} value={bpmText[1]} inputMode="decimal"
+                onChange={e => setBpmText([bpmText[0], e.target.value])} onBlur={commitBpm} onKeyDown={e => e.key === 'Enter' && commitBpm()} />
+            </div>
+          </>
+        ) : <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>No BPM yet: analyse tracks first.</div>}
+      </div>
+
+      {/* Key (Camelot, from the database) */}
+      {(facets?.keys.length ?? 0) > 0 && (
+        <div style={{ padding: '14px 16px', borderBottom: '1px solid var(--border)' }}>
+          <div style={sectionTitle}>Key</div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 4 }}>
+            {facets!.keys.map(k => {
+              const on = selectedKeys.has(k.value);
+              return (
+                <button key={k.value} onClick={() => toggle('keys', k.value)} aria-pressed={on} title={`${k.count} track${k.count === 1 ? '' : 's'}`}
+                  style={{
+                    padding: '3px 0', borderRadius: 5, fontSize: 11, fontFamily: 'JetBrains Mono, monospace', cursor: 'pointer',
+                    background: on ? 'rgba(34,211,238,0.2)' : 'rgba(255,255,255,0.04)',
+                    borderStyle: 'solid', borderWidth: 1, borderColor: on ? '#22d3ee' : 'var(--border)',
+                    color: on ? '#22d3ee' : 'var(--text-secondary)',
+                  }}>{k.value}</button>
+              );
+            })}
           </div>
         </div>
-        <input
-          type="range" min={60} max={200}
-          value={filters.bpmMin}
-          onChange={e => setFilters(prev => ({ ...prev, bpmMin: Math.min(Number(e.target.value), prev.bpmMax - 5) }))}
-          style={{ width: '100%' }}
-        />
-        <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 2 }}>
-          <span style={{ fontSize: 9, color: 'var(--text-muted)' }}>60</span>
-          <span style={{ fontSize: 9, color: 'var(--text-muted)' }}>200</span>
-        </div>
-      </div>
+      )}
 
-      {/* Energy level */}
-      <div style={{ padding: '14px 16px', borderBottom: '1px solid var(--border)' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-          <span style={{ fontSize: 10, fontWeight: 700, letterSpacing: '0.1em', textTransform: 'uppercase', color: 'var(--text-muted)' }}>Energy</span>
-          <span style={{ fontSize: 11, color: 'var(--accent)', fontFamily: 'JetBrains Mono, monospace', fontWeight: 600 }}>
-            {(filters.energyMin / 10).toFixed(1)}–{(filters.energyMax / 10).toFixed(1)}
-          </span>
+      {/* Energy */}
+      {facets?.energy && (
+        <div style={{ padding: '14px 16px' }}>
+          <div style={sectionTitle}>Energy</div>
+          <DualRange label="Energy" min={0} max={1} step={0.05}
+            lo={query.energyMin ?? 0} hi={query.energyMax ?? 1}
+            onChange={(lo, hi) => set({ energyMin: lo <= 0 ? null : lo, energyMax: hi >= 1 ? null : hi })} />
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: 'var(--text-muted)', marginTop: 4 }}>
+            <span>{(query.energyMin ?? 0).toFixed(2)}</span><span>{(query.energyMax ?? 1).toFixed(2)}</span>
+          </div>
         </div>
-        {/* Energy bar visualization */}
-        <div style={{ display: 'flex', gap: 2, marginBottom: 8 }}>
-          {Array.from({ length: 10 }, (_, i) => {
-            const inRange = i >= filters.energyMin && i < filters.energyMax;
-            return (
-              <div
-                key={i}
-                style={{
-                  flex: 1,
-                  height: 20,
-                  borderRadius: 3,
-                  background: inRange
-                    ? `hsl(${120 - i * 12}, 80%, 45%)`
-                    : 'rgba(255,255,255,0.05)',
-                  transition: 'background 0.1s',
-                  cursor: 'pointer',
-                }}
-                onClick={() => setFilters(prev => {
-                  // If clicking inside the current range or near it, we want a sensible way to drag/set the range.
-                  // For a simple UX, just reset the range strictly to the clicked bar (i, i+1) so the user can click multiple times to span.
-                  // Actually, let's just make it a simple single-value floor, so if you click bar 5, you get energy 5-10.
-                  // But wait, the previous logic was:
-                  // energyMin: i, energyMax: Math.max(i + 1, prev.energyMax)
-                  return {
-                    ...prev,
-                    energyMin: i,
-                    energyMax: Math.max(i + 1, prev.energyMax === 10 && i > 0 ? i + 1 : prev.energyMax)
-                  };
-                })}
-              />
-            );
-          })}
-        </div>
-        <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-          <span style={{ fontSize: 9, color: 'var(--text-muted)' }}>Low</span>
-          <span style={{ fontSize: 9, color: 'var(--text-muted)' }}>High</span>
-        </div>
-      </div>
-
-      {/* Apply button */}
-      <div style={{ padding: '12px 16px' }}>
-        <button
-          onClick={() => onApply?.(filters)}
-          className="btn btn-primary"
-          style={{ width: '100%', justifyContent: 'center' }}
-        >
-          Apply Filters
-        </button>
-      </div>
+      )}
     </div>
   );
 };
 
-export default FilterPanel;
+export default memo(FilterPanel);

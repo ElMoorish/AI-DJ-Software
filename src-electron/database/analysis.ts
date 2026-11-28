@@ -40,7 +40,8 @@ export class AnalysisManager {
         { file_path: track.file_path },
         {
           headers: { 'X-API-Key': this.apiKey, 'X-Signature': signature },
-          timeout: 60000 // 60 seconds hard timeout to prevent deadlocks
+          // One track normally takes seconds; allow for queueing behind other analyses.
+          timeout: 180000
         }
       );
 

@@ -1,6 +1,7 @@
 import { DatabaseManager } from './index';
 import { Track, LibraryStats, SearchQuery } from '../../src/types';
 import * as crypto from 'crypto';
+import { Facet, LibraryFacets, LibraryQuery, buildFacetQueries, buildTrackQuery, sortCamelot } from './libraryQuery';
 const uuidv4 = () => crypto.randomUUID();
 
 export interface NewTrack {
@@ -155,6 +156,31 @@ export class TrackRepository {
     params.push(limit, offset);
     const rows = await this.db.all<any>(sql, params);
     return rows.map(r => this.parseTrack(r));
+  }
+
+  /** Combined search + filters (genres, keys, BPM, energy), the library view's single query. */
+  async queryTracks(q: LibraryQuery): Promise<Track[]> {
+    const { sql, params } = buildTrackQuery(q);
+    const rows = await this.db.all<any>(sql, params as any[]);
+    return rows.map(r => this.parseTrack(r));
+  }
+
+  /** Live facets: genres and keys actually in the library (counts honour the other filters) and BPM/energy bounds. */
+  async getFacets(q: LibraryQuery = {}): Promise<LibraryFacets> {
+    const f = buildFacetQueries(q);
+    const total = await this.db.get<{ n: number }>(f.total.sql, f.total.params as any[]);
+    const matched = await this.db.get<{ n: number }>(f.matched.sql, f.matched.params as any[]);
+    const genres = await this.db.all<Facet>(f.genres.sql, f.genres.params as any[]);
+    const keys = await this.db.all<Facet>(f.keys.sql, f.keys.params as any[]);
+    const b = await this.db.get<{ bmin: number | null; bmax: number | null; emin: number | null; emax: number | null }>(f.bounds.sql, f.bounds.params as any[]);
+    return {
+      total: total?.n ?? 0,
+      matched: matched?.n ?? 0,
+      genres,
+      keys: sortCamelot(keys),
+      bpm: b?.bmin != null && b.bmax != null ? { min: Math.floor(b.bmin), max: Math.ceil(b.bmax) } : null,
+      energy: b?.emin != null && b.emax != null ? { min: b.emin, max: b.emax } : null,
+    };
   }
 
   async getLibraryStats(): Promise<LibraryStats> {

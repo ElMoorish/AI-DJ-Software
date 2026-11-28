@@ -16,6 +16,19 @@ import { getAudioEngine } from '../../audio/webAudioEngine';
 const ipc = (window as any).electron;
 const COLUMN_SIZES_KEY = 'aidj.libraryColumns';
 
+interface BatchIssue { trackId: string; title: string; message: string }
+interface BatchProgress {
+  jobId: string;
+  kind: 'write-tags' | 'analyze';
+  status: 'running' | 'done' | 'cancelled';
+  total: number;
+  done: number;
+  failed: number;
+  current: { trackId: string; title: string } | null;
+  errors: BatchIssue[];
+  warnings: BatchIssue[];
+}
+
 // ── Context Menu ───────────────────────────────────────────────────────────
 interface ContextMenuProps {
   x: number;
@@ -366,11 +379,20 @@ const LibraryTable: React.FC = () => {
     overscan: 10,
   });
 
-  const handleBatchWriteTags = async () => {
-    for (const id of selectedIds) {
-      await ipc.invoke('tracks:write-tags', id).catch(() => { });
-    }
+  // Batch jobs (Write Tags / Analyze) run in the main process; progress streams back.
+  const [batch, setBatch] = useState<BatchProgress | null>(null);
+  const [batchError, setBatchError] = useState<string | null>(null);
+  useEffect(() => {
+    const onProgress = (p: BatchProgress) => setBatch(prev => (!prev || prev.jobId === p.jobId || prev.status !== 'running') ? p : prev);
+    ipc.on?.('batch:progress', onProgress);
+    return () => ipc.off?.('batch:progress', onProgress);
+  }, []);
+  const startBatch = async (kind: BatchProgress['kind']) => {
+    setBatchError(null);
+    try { setBatch(await ipc.invoke('batch:start', { kind, trackIds: Array.from(selectedIds) })); }
+    catch (e: any) { setBatchError(e?.message ?? String(e)); }
   };
+  const batchRunning = batch?.status === 'running';
 
   const handleBatchEnrich = async () => {
     for (const id of selectedIds) {
@@ -385,9 +407,15 @@ const LibraryTable: React.FC = () => {
         <div className="flex items-center gap-2 px-4 py-2 bg-accent/10 border-b border-accent/20 shrink-0">
           <span className="text-xs font-bold text-accent">{selectedIds.size} selected</span>
           <div className="flex gap-2 ml-auto">
-            <button id="batch-write-tags-btn" onClick={handleBatchWriteTags}
-              className="text-xs px-3 py-1 rounded-lg bg-white/8 hover:bg-white/15 transition font-medium">
+            <button id="batch-write-tags-btn" onClick={() => startBatch('write-tags')} disabled={batchRunning}
+              title="Write BPM, key, genre, mood, energy and the 8 hot cues (Serato Markers2, MP3) into the files"
+              className="text-xs px-3 py-1 rounded-lg bg-white/8 hover:bg-white/15 transition font-medium disabled:opacity-40">
               🏷 Write Tags
+            </button>
+            <button id="batch-analyze-btn" onClick={() => startBatch('analyze')} disabled={batchRunning}
+              title="Analyse features, beats and sections, and generate the AI hot cues"
+              className="text-xs px-3 py-1 rounded-lg bg-white/8 hover:bg-white/15 transition font-medium disabled:opacity-40">
+              ⚡ Analyze
             </button>
             <button id="batch-enrich-btn" onClick={handleBatchEnrich}
               className="text-xs px-3 py-1 rounded-lg bg-white/8 hover:bg-white/15 transition font-medium">
@@ -398,6 +426,48 @@ const LibraryTable: React.FC = () => {
               ✕ Clear
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Batch progress (stays until dismissed, even if the selection changes) */}
+      {(batch || batchError) && (
+        <div className="px-4 py-2 border-b border-white/5 bg-white/[0.02] shrink-0" role="status" aria-live="polite">
+          {batchError ? (
+            <div className="text-xs text-red-400 flex justify-between">
+              <span>Could not start: {batchError}</span>
+              <button onClick={() => setBatchError(null)} className="text-text-muted hover:text-white">✕</button>
+            </div>
+          ) : batch && (
+            <>
+              <div className="flex items-center gap-3 text-xs">
+                <span className="font-bold text-text-primary shrink-0">
+                  {batch.kind === 'write-tags' ? 'Writing tags' : 'Analysing'} {batch.done}/{batch.total}
+                </span>
+                <span className="truncate text-text-muted flex-1">
+                  {batch.status === 'running' ? (batch.current?.title ?? '') : batch.status === 'cancelled' ? 'Cancelled (the track in progress was finished cleanly)' : 'Done'}
+                </span>
+                {batch.failed > 0 && (
+                  <span className="text-red-400 shrink-0" title={batch.errors.map(e => `${e.title}: ${e.message}`).join('\n')}>
+                    {batch.failed} failed
+                  </span>
+                )}
+                {batch.warnings.length > 0 && (
+                  <span className="text-amber-400 shrink-0" title={batch.warnings.map(e => `${e.title}: ${e.message}`).join('\n')}>
+                    {batch.warnings.length} warning{batch.warnings.length > 1 ? 's' : ''}
+                  </span>
+                )}
+                {batch.status === 'running' ? (
+                  <button onClick={() => ipc.invoke('batch:cancel', batch.jobId)} className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 shrink-0">Cancel</button>
+                ) : (
+                  <button onClick={() => setBatch(null)} className="text-text-muted hover:text-white shrink-0" aria-label="Dismiss">✕</button>
+                )}
+              </div>
+              <div className="mt-1.5 h-1 rounded bg-white/10 overflow-hidden">
+                <div className="h-full transition-all duration-300"
+                  style={{ width: `${batch.total ? (batch.done / batch.total) * 100 : 0}%`, background: batch.failed ? 'linear-gradient(90deg, var(--accent), #f87171)' : 'var(--accent)' }} />
+              </div>
+            </>
+          )}
         </div>
       )}
 

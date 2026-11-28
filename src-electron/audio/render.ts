@@ -7,6 +7,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { spawn, execSync } from 'child_process';
+import { clampTransitionMs } from '../playlist/exporter';
 
 export type RenderFormat = 'wav' | 'mp3' | 'flac';
 export type RenderQuality = 'high' | 'standard' | 'compressed';
@@ -93,10 +94,7 @@ export async function renderMix(opts: RenderOptions): Promise<void> {
 
         // Safety cap helper
         // FFmpeg audio filters (like fade/eq) can panic and return '4294967294' on micro-transitions (<1s)
-        const clampD = (ms: number) => {
-            if (ms < 1000) return 0;
-            return Math.min(ms, 45000);
-        };
+        const clampD = clampTransitionMs;   // shared with the cue-sheet timeline (exporter.ts)
 
         const safePaths = new Map<string, string>();
 

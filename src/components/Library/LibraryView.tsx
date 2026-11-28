@@ -1,6 +1,6 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useRef, useEffect, useState, useCallback } from 'react';
 import LibraryTable from './LibraryTable';
-import FilterPanel from './FilterPanel';
+import FilterPanel, { EMPTY_QUERY, LibraryFacets, LibraryQuery } from './FilterPanel';
 import SmartFolderModal from './SmartFolderModal';
 import { useStore } from '../../store';
 import { ScanJob } from '../../types';
@@ -20,6 +20,14 @@ interface SmartFolder { id: string; name: string; }
 const LibraryView: React.FC = () => {
   const { tracks, setTracks } = useStore();
   const [searchQuery, setSearchQuery] = useState('');
+  // Filters (search text lives in searchQuery); refs give event handlers the current values.
+  const [filters, setFilters] = useState<LibraryQuery>({ ...EMPTY_QUERY });
+  const [facets, setFacets] = useState<LibraryFacets | null>(null);
+  const filtersRef = useRef(filters);
+  filtersRef.current = filters;
+  const searchRef = useRef(searchQuery);
+  searchRef.current = searchQuery;
+  const queryToken = useRef(0);
   const [scanJob, setScanJob] = useState<ScanJob | null>(null);
   const [isScanning, setIsScanning] = useState(false);
   const [stats, setStats] = useState<{ total_tracks: number; analyzed_tracks: number } | null>(null);
@@ -27,14 +35,23 @@ const LibraryView: React.FC = () => {
   const [activeFolder, setActiveFolder] = useState<SmartFolder | null>(null);
   const [showSmartModal, setShowSmartModal] = useState(false);
 
+  /** One query for search + filters, plus live facets; stale responses are dropped. */
   const refreshLibrary = useCallback(async (query?: string) => {
+    const q: LibraryQuery = { ...filtersRef.current, search: query ?? searchRef.current };
+    const token = ++queryToken.current;
     try {
-      const data = query?.trim()
-        ? await el.invoke('library:search', query.trim())
-        : await el.invoke('library:get-tracks', { limit: 500, offset: 0 });
+      const [data, f] = await Promise.all([el.invoke('library:query', q), el.invoke('library:facets', q)]);
+      if (token !== queryToken.current) return;
       setTracks(data ?? []);
+      setFacets(f ?? null);
     } catch (e) { console.error('Failed to load library:', e); }
   }, [setTracks]);
+  // Batch analysis reports every track: refresh at most every 1.5 s.
+  const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scheduleRefresh = useCallback(() => {
+    if (refreshTimer.current) return;
+    refreshTimer.current = setTimeout(() => { refreshTimer.current = null; void refreshLibrary(); }, 1500);
+  }, [refreshLibrary]);
 
   const refreshStats = useCallback(async () => {
     try { const s = await el.invoke('library:get-stats'); setStats(s); } catch { }
@@ -62,16 +79,17 @@ const LibraryView: React.FC = () => {
     el.on?.('library:analysis-complete', () => {
       setIsScanning(false);
       setScanJob(prev => prev ? { ...prev, status: 'complete' } : null);
-      refreshLibrary(searchQuery);
+      scheduleRefresh();
       refreshStats();
     });
   }, []); // eslint-disable-line
 
+  // Instant filtering: a short debounce only so fast typing doesn't queue queries.
   useEffect(() => {
     if (activeFolder) return;
-    const timer = setTimeout(() => refreshLibrary(searchQuery), 300);
+    const timer = setTimeout(() => refreshLibrary(searchQuery), 120);
     return () => clearTimeout(timer);
-  }, [searchQuery, activeFolder]); // eslint-disable-line
+  }, [searchQuery, filters, activeFolder]); // eslint-disable-line
 
   const handleScanFolder = async () => {
     const folderPath = await el.invoke('dialog:open-directory');
@@ -364,21 +382,15 @@ const LibraryView: React.FC = () => {
         overflowY: 'auto',
         flexShrink: 0,
       }}>
-        <FilterPanel onApply={async (filters: any) => {
-          setActiveFolder(null);
-          try {
-            const data = await el.invoke('library:filter', {
-              genre: filters.genres.length > 0 ? filters.genres[0] : undefined,
-              bpm_min: filters.bpmMin,
-              bpm_max: filters.bpmMax,
-              energy_min: filters.energyMin / 10,
-              energy_max: filters.energyMax / 10,
-            });
-            setTracks(data ?? []);
-          } catch (e) {
-            console.error('Filter failed:', e);
-          }
-        }} />
+        <FilterPanel
+          query={{ ...filters, search: searchQuery }}
+          facets={facets}
+          onChange={q => {
+            setActiveFolder(null);
+            if ((q.search ?? '') !== searchQuery) setSearchQuery(q.search ?? '');
+            setFilters({ ...q, search: '' });
+          }}
+        />
       </aside>
 
       {/* Smart folder modal */}

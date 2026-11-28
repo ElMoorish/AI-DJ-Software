@@ -5,6 +5,10 @@
  */
 import { spawn } from 'child_process';
 import * as path from 'path';
+import {
+    Id3Frame, commFrame, geobFrame, readComm, readGeob, readTxxx, textFrame, txxxFrame, upsertFrames,
+} from './id3';
+import { MARKERS2_DESCRIPTION, SeratoCue, encodeMarkers2 } from './serato';
 
 export interface AnalysisTags {
     bpm?: number;
@@ -12,6 +16,14 @@ export interface AnalysisTags {
     genre?: string;
     mood?: string;
     energy?: number;       // 0.0–1.0, written as comment
+    /** Hot cues, written as a Serato Markers2 GEOB frame (MP3 only). */
+    cues?: SeratoCue[];
+}
+
+export interface TagWriteResult {
+    /** Hot cues embedded (0 for formats where Serato cues are not written). */
+    cuesWritten: number;
+    format: string;
 }
 
 /** Write tags using FFmpeg (works for all formats via -metadata) */
@@ -56,57 +68,60 @@ async function writeTagsViaFFmpeg(filePath: string, tags: AnalysisTags): Promise
     await fs.rename(tmpPath, filePath);
 }
 
-/** Write tags using node-id3 for MP3 files */
-async function writeTagsMP3(filePath: string, tags: AnalysisTags): Promise<void> {
-    let NodeID3: any;
+/** Frames this app owns; everything else in the tag is preserved byte-for-byte. */
+function isOurFrame(f: Id3Frame): boolean {
+    if (['TBPM', 'TKEY', 'TCON'].includes(f.id)) return true;
+    if (f.id === 'TXXX') return readTxxx(f.body).description === 'MOOD';
+    if (f.id === 'COMM') return readComm(f.body).description === COMMENT_DESCRIPTION;
+    if (f.id === 'GEOB') return readGeob(f.body).description === MARKERS2_DESCRIPTION;
+    return false;
+}
+
+const COMMENT_DESCRIPTION = 'AI DJ';
+
+/**
+ * MP3: rewrites only our ID3 frames (TBPM, TKEY, TCON, TXXX:MOOD, COMM "AI DJ",
+ * GEOB "Serato Markers2") and keeps all other frames and the audio unchanged.
+ * Written to a temp file, then renamed over the original.
+ */
+async function writeTagsMP3(filePath: string, tags: AnalysisTags): Promise<TagWriteResult> {
+    const fs = await import('fs/promises');
+    const original = await fs.readFile(filePath);
+    const frames: Id3Frame[] = [];
+    if (tags.bpm != null && tags.bpm > 0) frames.push(textFrame('TBPM', String(Math.round(tags.bpm))));
+    if (tags.key) frames.push(textFrame('TKEY', tags.key));
+    if (tags.genre) frames.push(textFrame('TCON', tags.genre));
+    if (tags.mood) frames.push(txxxFrame('MOOD', tags.mood));
+    if (tags.energy != null) frames.push(commFrame(COMMENT_DESCRIPTION, `Energy:${tags.energy.toFixed(2)}`));
+    const cues = tags.cues ?? [];
+    if (cues.length) {
+        frames.push(geobFrame(MARKERS2_DESCRIPTION, encodeMarkers2({ trackColor: '#FFFFFF', bpmLock: false, cues })));
+    }
+    // Only replace the kinds of frame we are writing now: a value we don't have
+    // (e.g. no mood yet) never deletes what is already in the file.
+    const writing = new Set(frames.map(f => f.id));
+    const updated = upsertFrames(original, frames, f => isOurFrame(f) && writing.has(f.id));
+    const tmp = `${filePath}.aidj-tmp`;
+    await fs.writeFile(tmp, updated);
     try {
-        NodeID3 = await import('node-id3');
-    } catch {
-        // Fallback to ffmpeg if node-id3 not installed
-        return writeTagsViaFFmpeg(filePath, tags);
+        await fs.rename(tmp, filePath);
+    } catch (e) {
+        await fs.rm(tmp, { force: true });
+        throw e;
     }
-
-    const id3Tags: Record<string, any> = {};
-
-    if (tags.bpm != null) {
-        id3Tags.bpm = String(Math.round(tags.bpm));
-    }
-    if (tags.key) {
-        // TKEY: initial key, standard ID3v2.4 frame
-        id3Tags.TKEY = { identifier: 'TKEY', value: tags.key };
-    }
-    if (tags.genre) {
-        id3Tags.genre = tags.genre;
-    }
-    if (tags.mood) {
-        // TMOO: mood/temperament, ID3v2.4
-        id3Tags.TMOO = { identifier: 'TMOO', value: tags.mood };
-    }
-    if (tags.energy != null) {
-        id3Tags.comment = { language: 'eng', text: `Energy:${tags.energy.toFixed(2)}` };
-    }
-
-    const result = NodeID3.default
-        ? NodeID3.default.update(id3Tags, filePath)
-        : NodeID3.update(id3Tags, filePath);
-
-    if (result !== true && result !== undefined) {
-        throw new Error(`node-id3 write failed: ${result}`);
-    }
+    return { cuesWritten: cues.length, format: 'mp3' };
 }
 
 /**
  * Write AI analysis tags to any audio file.
  * Dispatches to node-id3 for MP3, ffmpeg for everything else.
  */
-export async function writeTags(filePath: string, tags: AnalysisTags): Promise<void> {
+export async function writeTags(filePath: string, tags: AnalysisTags): Promise<TagWriteResult> {
     if (!filePath) throw new Error('No file path provided');
 
     const ext = path.extname(filePath).toLowerCase();
-    if (ext === '.mp3') {
-        await writeTagsMP3(filePath, tags);
-    } else {
-        // FLAC, OGG, AAC, AIFF, WAV, OPUS — all handled via ffmpeg
-        await writeTagsViaFFmpeg(filePath, tags);
-    }
+    if (ext === '.mp3') return writeTagsMP3(filePath, tags);
+    // FLAC, OGG, AAC, AIFF, WAV, OPUS: text tags via ffmpeg; Serato cues are not embedded.
+    await writeTagsViaFFmpeg(filePath, tags);
+    return { cuesWritten: 0, format: ext.slice(1) };
 }

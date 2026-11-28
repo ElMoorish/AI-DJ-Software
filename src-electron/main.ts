@@ -12,7 +12,9 @@ import { Mixer } from './audio/mixer';
 import { DeviceManager } from './audio/devices';
 import { generateWaveform } from './audio/waveform';
 import { generateApiKey } from './security';
-import { exportM3U, exportRekordboxXml, exportSeratoXml, exportCsv } from './playlist/exporter';
+import { exportM3U, exportRekordboxXml, exportSeratoXml, exportCsv, ExportCue, buildCueSheet, alignToHotCues } from './playlist/exporter';
+import { BatchItem, BatchKind, BatchRunner } from './database/batch';
+import { LibraryQuery } from './database/libraryQuery';
 import { renderMix, RenderFormat, RenderQuality } from './audio/render';
 import { writeTags } from './database/tagger';
 import { SmartFolderRepository, SmartFolderRule } from './database/smartfolders';
@@ -35,6 +37,9 @@ const AUDIO_READ_MAX_BYTES = 1024 * 1024 * 1024;
 let sequencer: PlaylistSequencer;
 let hotCues: HotCueRepository;
 let structureAnalyzer: StructureAnalyzer;
+const batches = new BatchRunner();
+/** Parallel /analyze requests: the models are heavy (GPU + CPU); more just queues and times out. */
+const ANALYSIS_CONCURRENCY = 2;
 let devices: DeviceManager;
 let mlApiKey: string;
 let sidecarProcess: ChildProcess | null = null;
@@ -101,7 +106,7 @@ async function initBackend() {
       console.log('[AI DJ] ML sidecar is online. Resetting previously failed tracks...');
       await (db as any).run('UPDATE tracks SET is_analyzed = 0 WHERE is_analyzed = -1');
       console.log('[AI DJ] Resuming pending background analysis...');
-      await analysis.runAnalysisQueue(4);
+      await analysis.runAnalysisQueue(ANALYSIS_CONCURRENCY);
       console.log('[AI DJ] Beat/structure analysis for tracks that need it...');
       await structureAnalyzer.runQueue();
     } catch (e) {
@@ -126,7 +131,7 @@ function registerIpcHandlers(win: BrowserWindow) {
 
       // 4. Queue deep audio analysis for the newly added tracks
       setTimeout(() => {
-        analysis.runAnalysisQueue(4)
+        analysis.runAnalysisQueue(ANALYSIS_CONCURRENCY)
           .then(() => structureAnalyzer.runQueue())
           .catch((e: Error) => console.error('[AI DJ] Analysis queue error:', e.message));
       }, 2000);
@@ -256,14 +261,25 @@ function registerIpcHandlers(win: BrowserWindow) {
     const playlist = await sequencer.loadPlaylist(playlistId);
     if (!playlist) throw new Error('Playlist not found');
 
-    const exportTracks = playlist.tracks.map(pt => ({
-      position: pt.position,
-      file_path: (pt.track as any).file_path ?? '',
-      title: pt.track.title,
-      artist: pt.track.artist,
-      duration_ms: pt.track.duration_ms,
-      bpm: (pt.track as any).bpm,
-      key_camelot: (pt.track as any).key_camelot,
+    const exportTracks = await Promise.all(playlist.tracks.map(async pt => {
+      const id = (pt.track as any).track_id as string;
+      const cues = (await hotCues.getCues(id)).filter(Boolean) as ExportCue[];
+      const structure = await hotCues.getStructure(id);
+      return {
+        position: pt.position,
+        file_path: (pt.track as any).file_path ?? '',
+        title: pt.track.title,
+        artist: pt.track.artist,
+        album: (pt.track as any).album,
+        genre: (pt.track as any).genre_primary,
+        duration_ms: pt.track.duration_ms,
+        sample_rate: (pt.track as any).sample_rate,
+        bitrate: (pt.track as any).bitrate,
+        bpm: structure?.bpm || (pt.track as any).bpm,
+        key_camelot: (pt.track as any).key_camelot,
+        cues: cues.map(c => ({ slot: c.slot, position_ms: c.position_ms, label: c.label, color: c.color })),
+        first_downbeat_ms: structure?.downbeats_ms?.find(d => d >= 0),
+      };
     }));
 
     const exportData = { name: playlist.name, playlist_id: playlist.playlist_id, tracks: exportTracks };
@@ -436,15 +452,20 @@ function registerIpcHandlers(win: BrowserWindow) {
 
     if (canceled || !filePath) return { canceled: true };
 
-    const renderTracks = playlist.tracks.map(pt => ({
-      file_path: (pt.track as any).file_path ?? '',
-      cue_in_ms: pt.cue_in_ms,
-      cue_out_ms: pt.cue_out_ms,
-      transition_type: pt.transition_type,
-      transition_duration_ms: pt.transition_duration_ms,
-      title: pt.track.title,
-      artist: pt.track.artist,
-      bpm: (pt.track as any).bpm ?? 128,
+    // Mix points follow the hot cues (INTRO in, OUTRO downbeat out) when a track has them.
+    const renderTracks = await Promise.all(playlist.tracks.map(async pt => {
+      const cues = (await hotCues.getCues((pt.track as any).track_id)).filter(Boolean) as { slot: number; position_ms: number }[];
+      const aligned = alignToHotCues(pt, cues.length ? cues : null, pt.track.duration_ms);
+      return {
+        file_path: (pt.track as any).file_path ?? '',
+        cue_in_ms: aligned.cue_in_ms,
+        cue_out_ms: aligned.cue_out_ms,
+        transition_type: pt.transition_type,
+        transition_duration_ms: pt.transition_duration_ms,
+        title: pt.track.title,
+        artist: pt.track.artist,
+        bpm: (pt.track as any).bpm ?? 128,
+      };
     }));
 
     await renderMix({
@@ -460,8 +481,11 @@ function registerIpcHandlers(win: BrowserWindow) {
       },
     });
 
+    // Cue sheet next to the mix: one INDEX per track at its mix point.
+    const cuePath = filePath.replace(/\.[^.\\/]+$/, '') + '.cue';
+    try { fs.writeFileSync(cuePath, buildCueSheet(playlist.name, 'AI DJ', filePath, renderTracks), 'utf-8'); } catch (e) { console.warn('[Render] cue sheet not written:', e); }
     await db.audit('MIX_RENDER', playlistId, 'SUCCESS', `${format}:${filePath}`);
-    return { filePath, format, tracks: renderTracks.length };
+    return { filePath, format, tracks: renderTracks.length, cueSheet: cuePath };
   });
 
   // ────────────── AUDIO SYSTEM ──────────────
@@ -534,15 +558,58 @@ function registerIpcHandlers(win: BrowserWindow) {
     smartFolders.resolveCount(rules, matchAll));
 
   // ───────────────── TAG WRITE-BACK ─────────────────
-  ipcMain.handle('tracks:write-tags', async (_event, trackId: string) => {
+  /** BPM, key, genre, mood, energy and the 8 hot cues (Serato Markers2, MP3) into the file. */
+  const writeTrackTags = async (trackId: string) => {
     const track = await trackRepo.getTrack(trackId);
     if (!track) throw new Error(`Track not found: ${trackId}`);
     const a = await (db as any).get(
       'SELECT f.bpm, f.key_camelot, f.energy, c.genre_primary, c.mood_primary FROM audio_features f LEFT JOIN classifications c ON f.track_id = c.track_id WHERE f.track_id = ?', [trackId]);
-    await writeTags(track.file_path, { bpm: a?.bpm, key: a?.key_camelot, genre: a?.genre_primary, mood: a?.mood_primary, energy: a?.energy });
-    await db.audit('TAG_WRITE', trackId, 'SUCCESS', track.file_path);
-    return { success: true };
+    const structure = await hotCues.getStructure(trackId);
+    const cues = (await hotCues.getCues(trackId)).filter(Boolean).map(c => ({ index: c!.slot, positionMs: c!.position_ms, color: c!.color, name: c!.label }));
+    const genre = a?.genre_primary && a.genre_primary !== 'Unknown' ? a.genre_primary : undefined;
+    const result = await writeTags(track.file_path, { bpm: structure?.bpm || a?.bpm, key: a?.key_camelot, genre, mood: a?.mood_primary, energy: a?.energy, cues });
+    await db.audit('TAG_WRITE', trackId, 'SUCCESS', `${track.file_path} cues=${result.cuesWritten}`);
+    return { result, cueCount: cues.length };
+  };
+
+  ipcMain.handle('tracks:write-tags', async (_event, trackId: string) => {
+    const { result } = await writeTrackTags(String(trackId));
+    return { success: true, ...result };
   });
+
+  // ────────────── LIBRARY QUERY / FACETS / BATCHES ──────────────
+
+  ipcMain.handle('library:query', async (_event, q: LibraryQuery) => trackRepo.queryTracks(q ?? {}));
+  ipcMain.handle('library:facets', async (_event, q: LibraryQuery) => trackRepo.getFacets(q ?? {}));
+
+  batches.onProgress = (p) => { if (!win.isDestroyed()) win.webContents.send('batch:progress', p); };
+
+  /** Batch Write Tags / Analyze over the selected tracks; progress on 'batch:progress'. */
+  ipcMain.handle('batch:start', async (_event, { kind, trackIds }: { kind: BatchKind; trackIds: string[] }) => {
+    if (kind !== 'write-tags' && kind !== 'analyze') throw new Error(`Unknown batch kind: ${kind}`);
+    const ids = Array.from(new Set((trackIds ?? []).map(String))).slice(0, 10000);
+    const items: BatchItem[] = [];
+    for (const id of ids) {
+      const t = await trackRepo.getTrack(id);
+      if (t) items.push({ trackId: id, title: `${t.artist} – ${t.title}` });
+    }
+    const work = kind === 'write-tags'
+      ? async (item: BatchItem) => {
+        const { result, cueCount } = await writeTrackTags(item.trackId);
+        if (cueCount > 0 && result.cuesWritten === 0) return `${result.format.toUpperCase()}: tags written, hot cues not embedded (Serato Markers2 is MP3-only here)`;
+      }
+      : async (item: BatchItem) => {
+        await analysis.analyzeTrack(item.trackId);
+        const row = await (db as any).get('SELECT is_analyzed FROM tracks WHERE track_id = ?', [item.trackId]);
+        if (row?.is_analyzed === -1) throw new Error('Feature analysis failed (see the audit log)');
+        const structure = await structureAnalyzer.analyze(item.trackId);
+        if (!structure) throw new Error(structureAnalyzer.progressOf(item.trackId)?.error ?? 'Beat/structure analysis failed');
+        win.webContents.send('library:analysis-complete', { trackId: item.trackId });
+      };
+    return batches.start(kind, items, work);
+  });
+
+  ipcMain.handle('batch:cancel', async (_event, jobId: string) => batches.cancel(String(jobId)));
 
   // ───────────────── MUSICBRAINZ ENRICHMENT ─────────────────
   const artCacheDir = path.join(app.getPath('userData'), 'cover-art');

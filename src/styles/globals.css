@@ -501,3 +501,11 @@ input[type="range"]:hover::-webkit-slider-thumb {
   cursor: col-resize; user-select: none; touch-action: none;
 }
 .col-resizer:hover, .col-resizer.is-resizing { background: var(--accent); opacity: 0.6; }
+
+/* Dual range sliders (FilterPanel): two overlaid native ranges, thumbs clickable */
+.dual-range::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none; pointer-events: auto;
+  width: 14px; height: 14px; border-radius: 50%;
+  background: var(--accent); border: 2px solid #0a0a0f; cursor: pointer;
+}
+.dual-range::-webkit-slider-runnable-track { background: transparent; height: 20px; }

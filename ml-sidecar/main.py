@@ -97,7 +97,10 @@ async def health(_: str = Security(require_api_key)):
 
 
 @app.post("/analyze", response_model=AnalyzeResponse)
-async def analyze_track(
+# Plain `def`: FastAPI runs it in its thread pool. As `async def`, this heavy
+# blocking work (librosa, genre/mood models, CLAP) froze the event loop, so
+# queued requests and /structure progress polls timed out on large libraries.
+def analyze_track(
     req: AnalyzeRequest,
     _: str = Security(require_api_key)
 ):
