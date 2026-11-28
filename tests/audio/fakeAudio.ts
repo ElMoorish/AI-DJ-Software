@@ -9,7 +9,8 @@ export type ParamEvent =
   | { kind: 'setValueAtTime'; value: number; time: number }
   | { kind: 'setTargetAtTime'; target: number; time: number; tc: number }
   | { kind: 'linearRamp'; value: number; time: number }
-  | { kind: 'cancel'; time: number };
+  | { kind: 'cancel'; time: number }
+  | { kind: 'curve'; values: number[]; time: number; duration: number };
 
 export class FakeParam {
   events: ParamEvent[] = [];
@@ -27,6 +28,11 @@ export class FakeParam {
   linearRampToValueAtTime(value: number, time: number) {
     this.events.push({ kind: 'linearRamp', value, time });
     this._v = value;
+    return this;
+  }
+  setValueCurveAtTime(values: Float32Array, time: number, duration: number) {
+    this.events.push({ kind: 'curve', values: Array.from(values), time, duration });
+    this._v = values[values.length - 1];
     return this;
   }
   lastTarget(): number | undefined {

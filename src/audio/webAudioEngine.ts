@@ -3,7 +3,8 @@
  *
  * Graph per deck:
  *   AudioBufferSourceNode → declick Gain → EQ low (shelf) → EQ mid (peak)
- *     → EQ high (shelf) → channel fader Gain → crossfader Gain ─┐
+ *     → EQ high (shelf) → auto bass (shelf, for bass swaps) → channel fader Gain
+ *     → crossfader Gain ─┐
  *                                                              ├→ master Gain → Analyser → destination
  *   (deck B identical) ────────────────────────────────────────┘
  *
@@ -18,6 +19,17 @@
  * Loops use the source node's native `loop` / `loopStart` / `loopEnd`, which
  * the audio thread applies sample-accurately; boundaries are snapped to whole
  * sample frames before they are set.
+ *
+ * Seamless mixing (see `sync.ts`): hot-cue jumps are scheduled on the next
+ * beat (next bar when synced); SYNC matches tempo and phase-locks the beat
+ * grids; auto-mix schedules the incoming deck's start on a downbeat of the
+ * outgoing one plus an equal-power crossfader sweep and a bass swap, all on
+ * the audio clock, so nothing depends on JS timer accuracy.
+ *
+ * Tempo is `tempo × nudge × phase-lock`, applied as an exact rate step at an
+ * anchored context time (no glide), so the position model stays exact under
+ * continuous sync corrections. A rate step changes pitch, never the waveform
+ * continuity, so it cannot click.
  */
 import { DeckState } from '../types';
 import { PcmCache, PcmCacheStats, DEFAULT_PCM_CACHE_BYTES } from './pcmCache';
@@ -25,9 +37,13 @@ import {
   LoopWindow, TransportAnchor, beatsToSec, clampSeek, makeLoopWindow, positionAt, reanchor,
 } from './transport';
 import {
-  CrossfadeCurve, DECLICK_SEC, EQ_BANDS, RATE_MAX, RATE_MIN, SMOOTHING, VOLUME_MAX,
+  CrossfadeCurve, DECLICK_SEC, EQ_BANDS, SMOOTHING, VOLUME_MAX,
   clamp, clampEqDb, crossfadeGains, gainToDb, smoothTo,
 } from './params';
+import {
+  BeatGrid, TEMPO_MAX, TEMPO_MIN, TransitionPlan, barIndexAt, beatIndexAt, beatInBar, ctxAtPos,
+  PllState, isUsableGrid, matchTempo, msAtBarIndex, msAtBeatIndex, planTransition, pllStep, regularizeGrid, wrapPhase,
+} from './sync';
 
 export type DeckId = 'A' | 'B';
 export type EqBand = 'low' | 'mid' | 'high';
@@ -52,7 +68,27 @@ export interface EngineDeckState extends Omit<DeckState, 'position_ms'> {
   load_status: DeckLoadStatus;
   load_error: string | null;
   sample_rate: number;
+  /** Effective rate (tempo × nudge × phase-lock). */
   playback_rate: number;
+  /** Base tempo multiplier set by SYNC or the tempo control. */
+  tempo: number;
+  sync: boolean;
+  has_grid: boolean;
+}
+
+export type JumpQuantize = 'auto' | 'beat' | 'bar' | 'off';
+
+export interface AutoMixState {
+  from: DeckId;
+  to: DeckId;
+  startCtx: number;
+  swapCtx: number;
+  endCtx: number;
+  bars: number;
+  reason: TransitionPlan['startReason'];
+  /** Crossfader position at the start and end of the sweep. */
+  xfFrom: number;
+  xfTo: number;
 }
 
 export interface EngineMasterState {
@@ -63,6 +99,7 @@ export interface EngineMasterState {
   sample_rate: number;
   base_latency_ms: number;
   output_latency_ms: number;
+  auto_mix: AutoMixState | null;
 }
 
 /** IPC surface used by the engine (injected for tests). */
@@ -92,6 +129,8 @@ interface DeckChannel {
   eqLow: BiquadFilterNode;
   eqMid: BiquadFilterNode;
   eqHigh: BiquadFilterNode;
+  /** Low shelf driven only by auto-mix bass swaps (user EQ stays untouched). */
+  autoLow: BiquadFilterNode;
   fader: GainNode;
   xfade: GainNode;
 
@@ -108,7 +147,21 @@ interface DeckChannel {
   cueSec: number;
   loop: LoopWindow | null;
   loopActive: boolean;
+  /** Effective playback rate = tempo × nudge × pll. */
   rate: number;
+  tempo: number;
+  nudge: number;
+  pll: number;
+  /** Beats-per-beat ratio against the master when synced (1, or 2 / 0.5 for half/double time). */
+  tempoRatio: 1 | 2 | 0.5;
+  sync: boolean;
+  grid: BeatGrid | null;
+  pllState: PllState;
+  /** INTRO / OUTRO cue positions (ms) used by auto-mix when none are passed. */
+  introMs: number | null;
+  outroMs: number | null;
+  /** Context time of the last phase-lock step (for its dt). */
+  pllLastCtx: number;
   eqDb: Record<EqBand, number>;
   volume: number;
 
@@ -116,6 +169,21 @@ interface DeckChannel {
 }
 
 const DEFAULT_LOOP_BEATS = 4;
+/** Scheduling lead for quantised actions (s): past the current render block. */
+const SCHEDULE_LEAD = 0.02;
+/** Phase-lock loop period (ms). Only control decisions run on this timer. */
+const PLL_TICK_MS = 100;
+/** Bass-kill depth for swaps (dB on a 200 Hz low shelf). */
+const BASS_KILL_DB = -40;
+const AUTO_LOW_HZ = 200;
+/** Points in scheduled crossfade curves. */
+const CURVE_POINTS = 128;
+/**
+ * Beat-aligned starts begin this much earlier in the track (and in time), so
+ * the attack of the transient on the beat is never cut: beat trackers place a
+ * beat a few ms after the onset (≈4 ms measured on click tracks).
+ */
+const PREROLL_SEC = 0.015;
 /** Fallback loop length when the track has no BPM yet. */
 const DEFAULT_LOOP_SEC = 2;
 /** Refuse absurd payloads before they reach the decoder. */
@@ -127,6 +195,7 @@ function emptySnapshot(deck: DeckId): EngineDeckState {
     is_playing: false, volume: 1, eq_low: 0, eq_mid: 0, eq_high: 0, cue_point_ms: 0,
     loop_start_ms: null, loop_end_ms: null, loop_active: false,
     load_status: 'empty', load_error: null, sample_rate: 0, playback_rate: 1,
+    tempo: 1, sync: false, has_grid: false,
   };
 }
 const EMPTY_DECK_SNAPSHOT: Record<DeckId, EngineDeckState> = { A: emptySnapshot('A'), B: emptySnapshot('B') };
@@ -158,6 +227,9 @@ export class AudioEngine {
   private crossfaderCurve: CrossfadeCurve = 'equal_power';
   private masterVolume = 1;
   private masterSnapshot: EngineMasterState;
+  private autoMix: AutoMixState | null = null;
+  private autoMixTimer: ReturnType<typeof setTimeout> | null = null;
+  private pllTimer: ReturnType<typeof setInterval> | null = null;
 
   private readonly listeners = new Set<() => void>();
   private readonly createContext: () => AudioContext;
@@ -211,8 +283,17 @@ export class AudioEngine {
   async loadTrack(deck: DeckId, trackId: string): Promise<void> {
     const ch = this.channels()[deck];
     const token = ++ch.loadToken;
+    if (this.autoMix && (this.autoMix.from === deck || this.autoMix.to === deck)) this.cancelAutoMix();
     this.stopSource(ch);
     ch.playing = false;
+    // A different track invalidates the grid; reloading the same track keeps it
+    // (its track id does not change, so nothing would send the grid again).
+    if (ch.meta?.track_id !== trackId) {
+      ch.grid = null;
+      ch.introMs = null;
+      ch.outroMs = null;
+      ch.sync = false;
+    }
     ch.status = 'loading';
     ch.error = null;
     this.emitDeck(ch);
@@ -254,9 +335,10 @@ export class AudioEngine {
     const ch = this.channels()[deck];
     ch.loadToken++;
     this.stopSource(ch);
+    if (this.autoMix && (this.autoMix.from === deck || this.autoMix.to === deck)) this.cancelAutoMix();
     Object.assign(ch, {
       meta: null, buffer: null, status: 'empty', error: null, playing: false,
-      pausedSec: 0, cueSec: 0, loop: null, loopActive: false,
+      pausedSec: 0, cueSec: 0, loop: null, loopActive: false, grid: null, sync: false,
     });
     this.emitDeck(ch);
   }
@@ -271,14 +353,21 @@ export class AudioEngine {
     if (ch.playing) return; // a concurrent play() won while we awaited
     let from = ch.pausedSec;
     if (from >= ch.buffer.duration - 1e-6) from = 0;
-    this.startSource(ch, from);
+    const inPhase = ch.sync ? this.inPhaseEntry(ch, from * 1000) : null;
+    if (inPhase) {
+      const at = this.withPreroll(ch, inPhase.offsetMs / 1000, inPhase.ctx);
+      this.startSource(ch, at.offsetSec, at.when);
+    }
+    else this.startSource(ch, from);
     ch.playing = true;
+    this.ensurePll();
     this.emitDeck(ch);
   }
 
   pause(deck: DeckId): void {
     const ch = this.channels()[deck];
     if (!ch.playing) return;
+    if (this.autoMix && (this.autoMix.from === deck || this.autoMix.to === deck)) this.cancelAutoMix();
     ch.pausedSec = this.audibleSec(ch);
     this.stopSource(ch);
     ch.playing = false;
@@ -332,13 +421,301 @@ export class AudioEngine {
     this.emitDeck(ch);
   }
 
-  /** Jumps to `ms` and keeps playing (hot-cue behaviour). Starts if paused. */
-  async jumpTo(deck: DeckId, ms: number): Promise<void> {
+  /**
+   * Hot-cue jump. While playing with a beat grid, the jump is scheduled on the
+   * next beat (next bar when synced, so bar lines stay aligned with the other
+   * deck), so the groove never stumbles. `quantize: 'off'` jumps immediately.
+   * Starts playback if paused. Returns the context time the jump takes effect.
+   */
+  async jumpTo(deck: DeckId, ms: number, opts: { quantize?: JumpQuantize } = {}): Promise<number> {
     const ch = this.channels()[deck];
-    if (!ch.buffer) return;
-    this.seek(deck, ms);
-    if (!ch.playing) await this.play(deck);
+    if (!ch.buffer) return 0;
+    const ctx = this.context();
+    const target = clampSeek(ms / 1000, ch.buffer.duration);
+    const mode = opts.quantize ?? 'auto';
+    if (!ch.playing || mode === 'off' || ch.loopActive || !isUsableGrid(ch.grid)) {
+      this.seek(deck, target * 1000);
+      if (!ch.playing) await this.play(deck);
+      return ctx.currentTime;
+    }
+    const unit = mode === 'auto' ? (ch.sync ? 'bar' : 'beat') : mode;
+    const t0 = Math.max(ctx.currentTime + SCHEDULE_LEAD, ch.anchor.contextTime);
+    const p0 = positionAt(ch.anchor, t0, null, ch.buffer.duration) * 1000;
+    const nextMs = unit === 'bar'
+      ? msAtBarIndex(ch.grid, Math.ceil(barIndexAt(ch.grid, p0) - 1e-9))
+      : msAtBeatIndex(ch.grid, Math.ceil(beatIndexAt(ch.grid, p0) - 1e-9));
+    const when = ctxAtPos(ch.anchor, nextMs / 1000);
+    this.spliceAt(ch, target, when, true);
+    this.emitDeck(ch);
+    return when;
   }
+
+  // ───────────────────────── beat grid / sync ─────────────────────────
+
+  /** Beat grid of the loaded track (from structure analysis); enables quantise and SYNC. */
+  setBeatGrid(deck: DeckId, grid: BeatGrid | null): void {
+    const ch = this.channels()[deck];
+    // Steady tracks get a constant-tempo grid: tracker errors in sparse intros
+    // would otherwise misplace entries and make the phase lock chase them.
+    ch.grid = isUsableGrid(grid)
+      ? regularizeGrid({ bpm: grid.bpm, beats_ms: [...grid.beats_ms], downbeats_ms: [...grid.downbeats_ms] },
+        ch.buffer ? ch.buffer.duration * 1000 : undefined).grid
+      : null;
+    if (!ch.grid) ch.sync = false;
+    if (!ch.grid) { ch.introMs = null; ch.outroMs = null; }
+    this.emitDeck(ch);
+  }
+
+  /** INTRO / OUTRO points of the loaded track (from its hot cues), used by auto-mix. */
+  setTransitionPoints(deck: DeckId, pts: { introMs: number | null; outroMs: number | null }): void {
+    const ch = this.channels()[deck];
+    ch.introMs = pts.introMs;
+    ch.outroMs = pts.outroMs;
+  }
+
+  /** The audio clock (s), for UI progress displays. */
+  currentTime(): number {
+    return this.ctx?.currentTime ?? 0;
+  }
+
+  /**
+   * SYNC: match this deck's tempo to the other deck and lock its beat phase
+   * (bar phase too, when the tempos are 1:1). While playing, the phase snap is
+   * a jump scheduled on the other deck's next beat; afterwards a slow
+   * phase-lock loop keeps the grids together. Returns false if impossible.
+   */
+  setSync(deck: DeckId, on: boolean): boolean {
+    const ch = this.channels()[deck];
+    const m = this.other(deck);
+    if (!on) {
+      ch.sync = false;
+      ch.pll = 1;
+      this.applyRate(ch);
+      this.emitDeck(ch);
+      return true;
+    }
+    if (!isUsableGrid(ch.grid) || !isUsableGrid(m.grid)) return false;
+    const match = matchTempo(m.grid.bpm * m.tempo * m.nudge, ch.grid.bpm);
+    if (!match) return false;
+    ch.sync = true;
+    ch.tempo = match.rate;
+    ch.tempoRatio = match.ratio;
+    ch.pll = 1;
+    ch.pllState = { integral: 0 };
+    ch.pllLastCtx = 0;
+    this.applyRate(ch);
+    if (ch.playing && m.playing && ch.buffer) {
+      const entry = this.inPhaseEntry(ch, this.audibleSec(ch) * 1000);
+      if (entry) this.spliceAt(ch, entry.offsetMs / 1000, entry.ctx, true);
+    }
+    this.ensurePll();
+    this.emitDeck(ch);
+    return true;
+  }
+
+  /**
+   * One phase-lock step (runs every 100 ms while a synced deck plays): follows
+   * the master's tempo and nudges the slave's rate by up to ±2 % to remove
+   * beat-phase drift. Public for tests.
+   */
+  phaseLockTick(): void {
+    if (!this.decks || !this.ctx) return;
+    for (const ch of Object.values(this.decks)) {
+      const m = this.other(ch.id);
+      if (!ch.sync || !ch.playing || !ch.buffer || !isUsableGrid(ch.grid)) continue;
+      if (!m.playing || !m.buffer || !isUsableGrid(m.grid)) continue;
+      const match = matchTempo(m.grid.bpm * m.tempo * m.nudge, ch.grid.bpm);
+      if (match) { ch.tempo = match.rate; ch.tempoRatio = match.ratio; }
+      const t = this.ctx.currentTime + SCHEDULE_LEAD;
+      // A scheduled start or jump is still pending: measure after it lands.
+      if (t < ch.anchor.contextTime || t < m.anchor.contextTime) continue;
+      const err = this.phaseErrorAt(ch, m, t);
+      const dt = ch.pllLastCtx > 0 ? t - ch.pllLastCtx : 0;
+      ch.pllLastCtx = t;
+      const pll = pllStep(ch.pllState, err, 60 / (m.grid.bpm * m.tempo * m.nudge), dt);
+      if (Math.abs(pll - ch.pll) > 1e-6 || Math.abs(ch.tempo * ch.nudge * pll - ch.rate) > 1e-9) {
+        ch.pll = pll;
+        this.applyRate(ch);
+        this.emitDeck(ch);
+      }
+    }
+    if (this.pllTimer && !Object.values(this.decks).some(c => c.sync)) {
+      clearInterval(this.pllTimer);
+      this.pllTimer = null;
+    }
+  }
+
+  /** Beat-phase difference (other deck − this deck, in beats), or null when not measurable. */
+  phaseErrorBeats(deck: DeckId): number | null {
+    if (!this.decks || !this.ctx) return null;
+    const ch = this.decks[deck];
+    const m = this.other(deck);
+    if (!ch.playing || !m.playing || !ch.buffer || !m.buffer || !isUsableGrid(ch.grid) || !isUsableGrid(m.grid)) return null;
+    const t = this.ctx.currentTime + SCHEDULE_LEAD;
+    if (t < ch.anchor.contextTime || t < m.anchor.contextTime) return null;
+    return this.phaseErrorAt(ch, m, t);
+  }
+
+  // ───────────────────────── auto mix ─────────────────────────
+
+  /**
+   * Seamless transition from `from` to `to`: the incoming track enters on its
+   * INTRO downbeat exactly on the outgoing track's OUTRO downbeat (or the next
+   * 8-bar phrase if OUTRO has passed), tempo-matched; the crossfader sweeps
+   * with an equal-power curve over the blend; the bass swaps on the mid-blend
+   * downbeat; the outgoing deck stops when the blend ends. All of it is
+   * scheduled on the audio clock up front.
+   */
+  startAutoMix(from: DeckId, to: DeckId, opts: { bars?: number; outroMs?: number | null; introMs?: number | null } = {}):
+    { ok: true; plan: TransitionPlan } | { ok: false; reason: string } {
+    const ctx = this.context();
+    const f = this.channels()[from];
+    const t = this.channels()[to];
+    if (from === to) return { ok: false, reason: 'Pick two different decks' };
+    if (!f.playing || !f.buffer) return { ok: false, reason: `Deck ${from} is not playing` };
+    if (!t.buffer) return { ok: false, reason: `Load a track on deck ${to}` };
+    if (!isUsableGrid(f.grid) || !isUsableGrid(t.grid)) return { ok: false, reason: 'Both tracks need beat analysis (AI button)' };
+    if (f.loopActive) return { ok: false, reason: `Exit the loop on deck ${from} first` };
+    this.cancelAutoMix();
+
+    const plan = planTransition({
+      earliestCtx: Math.max(ctx.currentTime + 0.1, f.anchor.contextTime),
+      from: { anchor: f.anchor, grid: f.grid, durationMs: f.buffer.duration * 1000, outroMs: opts.outroMs !== undefined ? opts.outroMs : f.outroMs },
+      to: { grid: t.grid, durationMs: t.buffer.duration * 1000, introMs: opts.introMs !== undefined ? opts.introMs : t.introMs },
+      bars: opts.bars ?? 16,
+    });
+    if (!plan) return { ok: false, reason: 'Tempos too far apart, or too little track left to blend' };
+
+    // Incoming deck: tempo-matched, bass killed, starts on the planned downbeat.
+    this.stopSource(t);
+    t.loopActive = false;
+    t.tempo = plan.toRate;
+    t.tempoRatio = plan.tempoRatio;
+    t.nudge = 1;
+    t.pll = 1;
+    t.pllState = { integral: 0 };
+    t.pllLastCtx = 0;
+    t.rate = t.tempo;
+    t.sync = true;
+    const now = ctx.currentTime;
+    const q = plan.beatSec / 8;
+    t.autoLow.gain.cancelScheduledValues(now);
+    t.autoLow.gain.setValueAtTime(BASS_KILL_DB, now);
+    t.autoLow.gain.setValueAtTime(BASS_KILL_DB, plan.swapCtx - q);
+    t.autoLow.gain.linearRampToValueAtTime(0, plan.swapCtx + q);
+    f.autoLow.gain.cancelScheduledValues(now);
+    f.autoLow.gain.setValueAtTime(0, now);
+    f.autoLow.gain.setValueAtTime(0, plan.swapCtx - q);
+    f.autoLow.gain.linearRampToValueAtTime(BASS_KILL_DB, plan.swapCtx + q);
+    const entry = this.withPreroll(t, plan.toOffsetMs / 1000, plan.startCtx);
+    this.startSource(t, entry.offsetSec, entry.when);
+    t.playing = true;
+
+    // Crossfader sweep from wherever it is to the incoming side.
+    const xfFrom = this.crossfader;
+    const xfTo = to === 'B' ? 1 : 0;
+    const curveA = new Float32Array(CURVE_POINTS);
+    const curveB = new Float32Array(CURVE_POINTS);
+    for (let i = 0; i < CURVE_POINTS; i++) {
+      const x = xfFrom + (xfTo - xfFrom) * (i / (CURVE_POINTS - 1));
+      [curveA[i], curveB[i]] = crossfadeGains(x, this.crossfaderCurve);
+    }
+    const decks = this.decks!;
+    for (const [ch, curve] of [[decks.A, curveA], [decks.B, curveB]] as const) {
+      ch.xfade.gain.cancelScheduledValues(now);
+      ch.xfade.gain.setValueAtTime(curve[0], now);
+      ch.xfade.gain.setValueCurveAtTime(curve, plan.startCtx, plan.endCtx - plan.startCtx);
+    }
+
+    // Outgoing deck stops once it is fully out. Keep the source attached so a
+    // nudge still reaches it, and so a cancel can splice in a live one.
+    const fSrc = f.source;
+    const fGain = f.sourceGain;
+    this.stopSource(f, plan.endCtx);
+    f.source = fSrc;
+    f.sourceGain = fGain;
+    this.autoMix = {
+      from, to, startCtx: plan.startCtx, swapCtx: plan.swapCtx, endCtx: plan.endCtx, bars: plan.bars,
+      reason: plan.startReason, xfFrom, xfTo,
+    };
+    if (this.autoMixTimer) clearTimeout(this.autoMixTimer);
+    this.autoMixTimer = setTimeout(() => this.finishAutoMix(), Math.max(0, (plan.endCtx - ctx.currentTime) * 1000) + 30);
+    this.ensurePll();
+    this.emitDeck(t);
+    this.emitMaster();
+    return { ok: true, plan };
+  }
+
+  /** Stops a pending or running auto-mix, leaving both decks where they are. */
+  cancelAutoMix(): void {
+    const am = this.autoMix;
+    if (!am || !this.decks || !this.ctx) return;
+    if (this.autoMixTimer) { clearTimeout(this.autoMixTimer); this.autoMixTimer = null; }
+    const now = this.ctx.currentTime;
+    const f = this.decks[am.from];
+    const t = this.decks[am.to];
+    this.autoMix = null;
+    if (now < am.startCtx) {
+      // Not audible yet: drop the incoming start entirely.
+      this.stopSource(t);
+      t.playing = false;
+      t.sync = false;
+      t.pausedSec = t.grid ? 0 : t.pausedSec;
+    }
+    // The outgoing source has a scheduled stop: splice in a live one.
+    if (f.playing && f.buffer && f.source) {
+      const at = Math.max(now + SCHEDULE_LEAD, f.anchor.contextTime);
+      this.spliceAt(f, positionAt(f.anchor, at, null, f.buffer.duration), at);
+    }
+    this.crossfader = this.crossfaderAt(am, now);
+    for (const ch of [f, t]) {
+      ch.autoLow.gain.cancelScheduledValues(now);
+      ch.autoLow.gain.setValueAtTime(ch.autoLow.gain.value, now);
+      ch.autoLow.gain.setTargetAtTime(0, now, SMOOTHING.eq);
+    }
+    for (const ch of [this.decks.A, this.decks.B]) {
+      ch.xfade.gain.cancelScheduledValues(now);
+      ch.xfade.gain.setValueAtTime(ch.xfade.gain.value, now);
+    }
+    this.applyCrossfader(true);
+    this.emitDeck(f);
+    this.emitDeck(t);
+    this.emitMaster();
+  }
+
+  /** Crossfader position right now, following a running auto-mix sweep. */
+  crossfaderNow(): number {
+    if (!this.autoMix || !this.ctx) return this.crossfader;
+    return this.crossfaderAt(this.autoMix, this.ctx.currentTime);
+  }
+
+  private crossfaderAt(am: AutoMixState, t: number): number {
+    const u = Math.max(0, Math.min(1, (t - am.startCtx) / (am.endCtx - am.startCtx)));
+    return am.xfFrom + (am.xfTo - am.xfFrom) * u;
+  }
+
+  private finishAutoMix(): void {
+    const am = this.autoMix;
+    this.autoMixTimer = null;
+    if (!am || !this.decks || !this.ctx) return;
+    const f = this.decks[am.from];
+    const t = this.decks[am.to];
+    f.playing = false;
+    f.pausedSec = f.buffer ? positionAt(f.anchor, am.endCtx, null, f.buffer.duration) : 0;
+    f.sync = false;
+    const now = this.ctx.currentTime;
+    f.autoLow.gain.cancelScheduledValues(now);
+    f.autoLow.gain.setValueAtTime(0, now + DECLICK_SEC * 2);   // silent by now: reset safely
+    t.sync = false;                                             // the incoming deck is the master now
+    t.pll = 1;
+    this.applyRate(t);
+    this.crossfader = am.xfTo;
+    this.autoMix = null;
+    this.emitDeck(f);
+    this.emitDeck(t);
+    this.emitMaster();
+  }
+
 
   // ───────────────────────── loops ─────────────────────────
 
@@ -393,21 +770,31 @@ export class AudioEngine {
     this.emitDeck(ch);
   }
 
-  /** Pitch nudge / tempo: rate in [0.9, 1.1]. The playhead stays continuous. */
-  setPlaybackRate(deck: DeckId, rate: number): void {
+  /** Base tempo multiplier in [0.84, 1.16]. Turns SYNC off (a manual tempo overrides it). */
+  setTempo(deck: DeckId, tempo: number): void {
     const ch = this.channels()[deck];
-    const r = clamp(rate, RATE_MIN, RATE_MAX);
-    const now = this.context().currentTime;
-    if (ch.playing && ch.buffer) {
-      ch.prev = { anchor: ch.anchor, loop: this.activeLoop(ch) };
-      ch.anchor = reanchor(ch.anchor, now, r, this.activeLoop(ch), ch.buffer.duration);
-      if (ch.source) smoothTo(ch.source.playbackRate, r, now, SMOOTHING.rate);
-    }
-    ch.rate = r;
+    ch.tempo = clamp(tempo, TEMPO_MIN, TEMPO_MAX);
+    ch.sync = false;
+    ch.pll = 1;
+    this.applyRate(ch);
+    this.emitDeck(ch);
+  }
+
+  /** Alias kept for callers of the stage-1 API: sets the base tempo. */
+  setPlaybackRate(deck: DeckId, rate: number): void {
+    this.setTempo(deck, rate);
+  }
+
+  /** Temporary pitch bend (held nudge buttons): `factor` multiplies the tempo; 1 releases. */
+  nudge(deck: DeckId, factor: number): void {
+    const ch = this.channels()[deck];
+    ch.nudge = clamp(factor, 0.9, 1.1);
+    this.applyRate(ch);
     this.emitDeck(ch);
   }
 
   setCrossfader(value: number, curve: CrossfadeCurve = this.crossfaderCurve): void {
+    if (this.autoMix) this.cancelAutoMix();
     this.crossfader = clamp(value, 0, 1);
     this.crossfaderCurve = curve;
     this.applyCrossfader(true);
@@ -441,6 +828,9 @@ export class AudioEngine {
   }
 
   async dispose(): Promise<void> {
+    if (this.pllTimer) { clearInterval(this.pllTimer); this.pllTimer = null; }
+    if (this.autoMixTimer) { clearTimeout(this.autoMixTimer); this.autoMixTimer = null; }
+    this.autoMix = null;
     if (this.decks) for (const ch of Object.values(this.decks)) this.stopSource(ch);
     this.cache.clear();
     await this.ctx?.close();
@@ -503,19 +893,26 @@ export class AudioEngine {
     const eqLow = mk('low');
     const eqMid = mk('mid');
     const eqHigh = mk('high');
+    const autoLow = ctx.createBiquadFilter();
+    autoLow.type = 'lowshelf';
+    autoLow.frequency.value = AUTO_LOW_HZ;
+    autoLow.gain.value = 0;
     const fader = ctx.createGain();
     const xfade = ctx.createGain();
     eqLow.connect(eqMid);
     eqMid.connect(eqHigh);
-    eqHigh.connect(fader);
+    eqHigh.connect(autoLow);
+    autoLow.connect(fader);
     fader.connect(xfade);
     xfade.connect(master);
 
     const ch: DeckChannel = {
       id, meta: null, buffer: null, status: 'empty', error: null, loadToken: 0,
-      source: null, sourceGain: null, eqLow, eqMid, eqHigh, fader, xfade,
+      source: null, sourceGain: null, eqLow, eqMid, eqHigh, autoLow, fader, xfade,
       playing: false, anchor: { contextTime: 0, positionSec: 0, rate: 1 }, prev: null,
       pausedSec: 0, cueSec: 0, loop: null, loopActive: false, rate: 1,
+      tempo: 1, nudge: 1, pll: 1, tempoRatio: 1, sync: false, grid: null,
+      pllState: { integral: 0 }, pllLastCtx: 0, introMs: null, outroMs: null,
       eqDb: { low: 0, mid: 0, high: 0 }, volume: 1,
       snapshot: undefined as unknown as EngineDeckState,
     };
@@ -566,7 +963,7 @@ export class AudioEngine {
     return ctx.currentTime;
   }
 
-  private startSource(ch: DeckChannel, offsetSec: number): void {
+  private startSource(ch: DeckChannel, offsetSec: number, at?: number): void {
     const ctx = this.context();
     const buffer = ch.buffer!;
     const loop = this.activeLoop(ch);
@@ -575,7 +972,7 @@ export class AudioEngine {
     // engine's position model identical to the source node's behaviour).
     if (loop && offset >= loop.endSec) offset = loop.startSec;
 
-    const when = ctx.currentTime;
+    const when = Math.max(at ?? ctx.currentTime, ctx.currentTime);
     const src = ctx.createBufferSource();
     src.buffer = buffer;
     src.playbackRate.value = ch.rate;
@@ -610,19 +1007,112 @@ export class AudioEngine {
     ch.prev = null;
   }
 
-  /** Fades the live source out over DECLICK_SEC and releases it. */
-  private stopSource(ch: DeckChannel): void {
+  /** Fades the live source out over DECLICK_SEC (from `at`, default now) and releases it. */
+  private stopSource(ch: DeckChannel, at?: number): void {
     const src = ch.source;
     const g = ch.sourceGain;
     ch.source = null;
     ch.sourceGain = null;
     if (!src || !g || !this.ctx) return;
     const now = this.ctx.currentTime;
-    g.gain.cancelScheduledValues(now);
-    g.gain.setValueAtTime(g.gain.value, now);
-    g.gain.linearRampToValueAtTime(0, now + DECLICK_SEC);
-    try { src.stop(now + DECLICK_SEC + 0.001); } catch { /* not started */ }
+    const when = Math.max(at ?? now, now);
+    g.gain.cancelScheduledValues(when);
+    g.gain.setValueAtTime(when > now ? 1 : g.gain.value, when);
+    g.gain.linearRampToValueAtTime(0, when + DECLICK_SEC);
+    try { src.stop(when + DECLICK_SEC + 0.001); } catch { /* not started */ }
   }
+
+  /**
+   * Replaces the playing source with one starting at `offsetSec`, both
+   * switching at context time `when` (4 ms crossfade). Until then the audible
+   * playhead keeps following the old source.
+   */
+  private spliceAt(ch: DeckChannel, offsetSec: number, when: number, aligned = false): void {
+    const prevSeg = { anchor: ch.anchor, loop: this.activeLoop(ch) };
+    const at = aligned ? this.withPreroll(ch, offsetSec, when) : { offsetSec, when };
+    this.stopSource(ch, at.when);
+    this.startSource(ch, at.offsetSec, at.when);
+    if (at.when > this.context().currentTime) ch.prev = prevSeg;
+  }
+
+  /**
+   * Shifts a beat-aligned start PREROLL_SEC earlier in the track and in time
+   * (alignment unchanged) so the onset before the grid beat is played. Limited
+   * by the start of the track and by how far ahead the start is scheduled.
+   */
+  private withPreroll(ch: DeckChannel, offsetSec: number, when: number): { offsetSec: number; when: number } {
+    const headroom = (when - (this.context().currentTime + 0.005)) * ch.rate;
+    const pre = Math.max(0, Math.min(PREROLL_SEC, offsetSec, headroom));
+    return { offsetSec: offsetSec - pre, when: when - pre / ch.rate };
+  }
+
+  /** Applies tempo × nudge × pll as an exact rate step anchored now. */
+  private applyRate(ch: DeckChannel): void {
+    const r = clamp(ch.tempo * ch.nudge * ch.pll, 0.5, 2);
+    if (Math.abs(r - ch.rate) < 1e-12) return;
+    const ctx = this.context();
+    const now = ctx.currentTime;
+    if (ch.playing && ch.buffer && ch.source && now >= ch.anchor.contextTime) {
+      ch.prev = { anchor: ch.anchor, loop: this.activeLoop(ch) };
+      ch.anchor = reanchor(ch.anchor, now, r, this.activeLoop(ch), ch.buffer.duration);
+      ch.source.playbackRate.cancelScheduledValues(now);
+      ch.source.playbackRate.setValueAtTime(r, now);
+    } else if (ch.source) {
+      // Scheduled (not yet started) source: it starts at the new rate.
+      ch.source.playbackRate.cancelScheduledValues(0);
+      ch.source.playbackRate.setValueAtTime(r, 0);
+      ch.anchor = { ...ch.anchor, rate: r };
+    }
+    ch.rate = r;
+  }
+
+  private other(deck: DeckId): DeckChannel {
+    return this.channels()[deck === 'A' ? 'B' : 'A'];
+  }
+
+  /** Beat-phase error (master − slave, in master beats) at context time `t`. */
+  private phaseErrorAt(ch: DeckChannel, m: DeckChannel, t: number): number {
+    const pm = positionAt(m.anchor, t, this.activeLoop(m), m.buffer!.duration) * 1000;
+    const ps = positionAt(ch.anchor, t, this.activeLoop(ch), ch.buffer!.duration) * 1000;
+    return wrapPhase(beatIndexAt(m.grid!, pm) - beatIndexAt(ch.grid!, ps) / ch.tempoRatio);
+  }
+
+  /**
+   * Where and when this deck should (re)start to be in phase with the other
+   * deck: on the master's next beat, at the slave beat nearest `nearMs` with
+   * the same position in the bar (1:1 tempo), else simply the nearest beat.
+   */
+  private inPhaseEntry(ch: DeckChannel, nearMs: number): { offsetMs: number; ctx: number } | null {
+    const m = this.other(ch.id);
+    if (!m.playing || !m.buffer || !isUsableGrid(m.grid) || !isUsableGrid(ch.grid) || m.loopActive) return null;
+    const ctx = this.context();
+    const t0 = Math.max(ctx.currentTime + SCHEDULE_LEAD, m.anchor.contextTime);
+    const pm = positionAt(m.anchor, t0, null, m.buffer.duration) * 1000;
+    const mBeatMs = msAtBeatIndex(m.grid, Math.ceil(beatIndexAt(m.grid, pm) - 1e-9));
+    const when = ctxAtPos(m.anchor, mBeatMs / 1000);
+    // Never before the start of the track: a clamped offset would not be on a beat.
+    const firstBeat = Math.ceil(beatIndexAt(ch.grid, 0) - 1e-9);
+    let k = Math.max(firstBeat, Math.round(beatIndexAt(ch.grid, nearMs)));
+    if (ch.tempoRatio === 1) {
+      const want = Math.round(beatInBar(m.grid, mBeatMs)) % 4;
+      const posOf = (i: number) => ((Math.round(beatInBar(ch.grid!, msAtBeatIndex(ch.grid!, i))) % 4) + 4) % 4;
+      let best = -1;
+      let bestD = Infinity;
+      for (let d = -3; d <= 3; d++) {
+        const cand = k + d;
+        if (cand < firstBeat || posOf(cand) !== want) continue;
+        if (Math.abs(d) < bestD) { best = cand; bestD = Math.abs(d); }
+      }
+      if (bestD < Infinity) k = best;
+    }
+    return { offsetMs: msAtBeatIndex(ch.grid, k), ctx: when };
+  }
+
+  private ensurePll(): void {
+    if (this.pllTimer || !this.decks || !Object.values(this.decks).some(c => c.sync)) return;
+    this.pllTimer = setInterval(() => this.phaseLockTick(), PLL_TICK_MS);
+  }
+
 
   private applyLoop(ch: DeckChannel, win: LoopWindow, active: boolean): void {
     const buffer = ch.buffer;
@@ -673,7 +1163,7 @@ export class AudioEngine {
       title: ch.meta?.title ?? '',
       artist: ch.meta?.artist ?? '',
       duration_ms: durMs,
-      bpm: (ch.meta?.bpm ?? 0) * ch.rate,
+      bpm: (ch.grid?.bpm || ch.meta?.bpm || 0) * ch.rate,
       key_camelot: ch.meta?.key_camelot ?? '',
       is_playing: ch.playing,
       volume: ch.volume,
@@ -688,6 +1178,9 @@ export class AudioEngine {
       load_error: ch.error,
       sample_rate: ch.buffer?.sampleRate ?? 0,
       playback_rate: ch.rate,
+      tempo: ch.tempo,
+      sync: ch.sync,
+      has_grid: !!ch.grid,
     };
   }
 
@@ -701,6 +1194,7 @@ export class AudioEngine {
       sample_rate: ctx?.sampleRate ?? 0,
       base_latency_ms: (ctx?.baseLatency ?? 0) * 1000,
       output_latency_ms: ((ctx as any)?.outputLatency ?? 0) * 1000,
+      auto_mix: this.autoMix,
     };
   }
 

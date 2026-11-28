@@ -175,6 +175,44 @@ def bpm_from_beats(beats_s: np.ndarray) -> float:
     return round(60.0 / float(period), 2) if period > 0 else round(60.0 / med, 2)
 
 
+REGULAR_MAX_RMS_S = 0.008
+REGULAR_OUTLIER_S = 0.030
+REGULAR_MIN_INLIERS = 0.85
+
+
+def regularize_constant_tempo(beats_s: np.ndarray, duration_s: float) -> tuple[np.ndarray, bool, float, int]:
+    """Constant-tempo grid for steady tracks (same rule as `regularizeGrid` in sync.ts).
+
+    Trackers are least sure in sparse intros and breakdowns, where a beat can
+    sit 100 ms off; mixes entering there would flam. When >= 85 % of the beats
+    lie within a few ms of one straight line (RMS <= 8 ms), the grid becomes
+    that line, extended over the whole track. Otherwise the beats are kept.
+    Returns (beats, regularised?, rms_s, outliers).
+    """
+    b = np.asarray(beats_s, dtype=float)
+    n = len(b)
+    if n < 16:
+        return b, False, float("nan"), 0
+    med = float(np.median(np.diff(b)))
+    if med <= 0:
+        return b, False, float("nan"), 0
+    idx = np.concatenate([[0.0], np.cumsum(np.maximum(1, np.round(np.diff(b) / med)))])
+    slope, icpt = np.polyfit(idx, b, 1)
+    keep = np.ones(n, bool)
+    for _ in range(3):
+        keep = np.abs(b - (slope * idx + icpt)) <= REGULAR_OUTLIER_S
+        if keep.sum() < 8:
+            return b, False, float("nan"), int(n - keep.sum())
+        slope, icpt = np.polyfit(idx[keep], b[keep], 1)
+    rms = float(np.sqrt(np.mean((b[keep] - (slope * idx[keep] + icpt)) ** 2)))
+    outliers = int(n - keep.sum())
+    if rms > REGULAR_MAX_RMS_S or keep.sum() < REGULAR_MIN_INLIERS * n or slope <= 0:
+        return b, False, rms, outliers
+    k0 = int(np.ceil(-icpt / slope - 1e-9))
+    k1 = int(np.floor((duration_s - icpt) / slope))
+    return icpt + slope * np.arange(k0, k1 + 1), True, rms, outliers
+
+
 def regularize_downbeats(beats_s: np.ndarray, downbeats_s: np.ndarray, meter: int = 4, tol: float = 0.07) -> np.ndarray:
     """A steady bar grid: every `meter`-th beat, at the phase most detected
     downbeats agree with. Falls back to phase 0 when there are no votes."""
@@ -350,6 +388,9 @@ def track_beats(y: np.ndarray, sr: int, progress: Progress = _noop) -> dict:
         beats, downbeats = _librosa_beats(y, sr)
         backend, device = "librosa", "cpu"
 
+    beats, regular, rms, outliers = regularize_constant_tempo(beats, len(y) / sr)
+    if regular:
+        notes.append(f"constant-tempo grid (rms {rms * 1000:.1f} ms, {outliers} tracker outliers replaced)")
     raw_downbeats = 0 if downbeats is None else len(downbeats)
     downbeats = regularize_downbeats(beats, downbeats if downbeats is not None else [])
 

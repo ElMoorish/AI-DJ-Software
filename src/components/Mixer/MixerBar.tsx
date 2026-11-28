@@ -318,7 +318,14 @@ const DeckPanel = memo<{ deck: DeckId; containerWidth: number }>(({ deck, contai
   const onEqLow = useCallback((db: number) => engine.setEq(deck, 'low', db), [engine, deck]);
   const onEqMid = useCallback((db: number) => engine.setEq(deck, 'mid', db), [engine, deck]);
   const onEqHigh = useCallback((db: number) => engine.setEq(deck, 'high', db), [engine, deck]);
-  const nudge = (rate: number) => engine.setPlaybackRate(deck, rate);
+  // Held nudge = temporary pitch bend on top of the tempo (SYNC keeps working).
+  const nudge = (factor: number) => engine.nudge(deck, factor);
+  const otherHasGrid = useDeckValue(deck === 'A' ? 'B' : 'A', s => s.has_grid);
+  const [syncMsg, setSyncMsg] = useState<string | null>(null);
+  const toggleSync = () => {
+    const ok = engine.setSync(deck, !state.sync);
+    setSyncMsg(ok ? null : 'Tempos too far apart to sync (±16 %, or half/double time)');
+  };
 
   // Hot cues drawn on the waveform, coloured like their pads.
   const waveformWithCues = useMemo<WaveformData | null>(() => {
@@ -327,7 +334,7 @@ const DeckPanel = memo<{ deck: DeckId; containerWidth: number }>(({ deck, contai
     return { ...waveform, cue_points: cuePoints };
   }, [waveform, hotCues.cues]);
   const gridBpm = hotCues.structure?.bpm || state.bpm;
-  const release = () => { if (state.playback_rate !== 1) nudge(1); };
+  const release = () => nudge(1);
 
   return (
     <div style={{
@@ -365,14 +372,33 @@ const DeckPanel = memo<{ deck: DeckId; containerWidth: number }>(({ deck, contai
               {state.bpm > 0 ? state.bpm.toFixed(1) : '—'}
             </div>
             <div style={{ fontSize: 9, fontWeight: 700, letterSpacing: '0.08em', color: 'var(--text-muted)', textTransform: 'uppercase' }}>BPM</div>
-            {state.key_camelot && (
-              <div style={{
-                marginTop: 3, padding: '2px 6px', borderRadius: 4, background: `${accentColor}20`,
-                color: accentColor, fontSize: 10, fontWeight: 700, letterSpacing: '0.05em',
-              }}>
-                {state.key_camelot}
-              </div>
-            )}
+            <div style={{ display: 'flex', gap: 4, justifyContent: 'flex-end', marginTop: 3 }}>
+              <button
+                onClick={toggleSync}
+                disabled={!ready || !state.has_grid || !otherHasGrid}
+                title={syncMsg ?? (!state.has_grid || !otherHasGrid
+                  ? 'SYNC needs beat analysis on both decks (AI button)'
+                  : state.sync ? 'Synced: tempo matched and beats phase-locked to the other deck. Click to release.'
+                    : 'Match tempo and lock the beats to the other deck')}
+                style={{
+                  padding: '1px 6px', borderRadius: 4, fontSize: 9, fontWeight: 800, letterSpacing: '0.06em',
+                  cursor: ready && state.has_grid && otherHasGrid ? 'pointer' : 'default',
+                  background: state.sync ? accentColor : 'transparent',
+                  color: state.sync ? '#0a0a0f' : syncMsg ? '#ff4f6a' : 'var(--text-muted)',
+                  borderStyle: 'solid', borderWidth: 1,
+                  borderColor: state.sync ? accentColor : syncMsg ? '#ff4f6a' : 'rgba(255,255,255,0.15)',
+                  opacity: !state.has_grid || !otherHasGrid ? 0.45 : 1,
+                }}
+              >SYNC</button>
+              {state.key_camelot && (
+                <div style={{
+                  padding: '2px 6px', borderRadius: 4, background: `${accentColor}20`,
+                  color: accentColor, fontSize: 10, fontWeight: 700, letterSpacing: '0.05em',
+                }}>
+                  {state.key_camelot}
+                </div>
+              )}
+            </div>
           </div>
         )}
       </div>
@@ -485,10 +511,53 @@ const DeckPanel = memo<{ deck: DeckId; containerWidth: number }>(({ deck, contai
 });
 
 /* ── Center column (master section) ───────────────────────────── */
+const AUTO_MIX_BARS = [8, 16, 32] as const;
+
 const MasterColumn = memo<{ onRender: () => void }>(({ onRender }) => {
   const engine = getAudioEngine();
-  const { crossfader } = useMasterState();
+  const { crossfader, auto_mix: autoMix } = useMasterState();
   const readPeak = useCallback(() => engine.getPeakDb(), [engine]);
+  const aPlaying = useDeckValue('A', s => s.is_playing);
+  const bPlaying = useDeckValue('B', s => s.is_playing);
+  const aReady = useDeckValue('A', s => s.load_status === 'ready');
+  const bReady = useDeckValue('B', s => s.load_status === 'ready');
+  const [bars, setBars] = useState<number>(16);
+  const [mixMsg, setMixMsg] = useState<string | null>(null);
+  const xfRef = useRef<HTMLInputElement>(null);
+  const statusRef = useRef<HTMLSpanElement>(null);
+  const barRef = useRef<HTMLDivElement>(null);
+
+  // The audible deck mixes out into the other one.
+  const from: DeckId | null = aPlaying && bPlaying ? (crossfader <= 0.5 ? 'A' : 'B') : aPlaying ? 'A' : bPlaying ? 'B' : null;
+  const to: DeckId | null = from ? (from === 'A' ? 'B' : 'A') : null;
+  const canMix = !!from && (to === 'A' ? aReady : bReady);
+
+  // While a mix runs, move the crossfader and the progress line every frame.
+  useEffect(() => {
+    if (!autoMix) return;
+    let raf = 0;
+    const tick = () => {
+      const now = engine.currentTime();
+      if (xfRef.current) xfRef.current.value = String(engine.crossfaderNow());
+      const total = autoMix.endCtx - autoMix.startCtx;
+      const u = Math.max(0, Math.min(1, (now - autoMix.startCtx) / total));
+      if (barRef.current) barRef.current.style.transform = `scaleX(${u})`;
+      if (statusRef.current) {
+        statusRef.current.textContent = now < autoMix.startCtx
+          ? `${autoMix.from}→${autoMix.to} in ${Math.ceil(autoMix.startCtx - now)} s`
+          : `${autoMix.from}→${autoMix.to} · bar ${Math.min(autoMix.bars, Math.floor(u * autoMix.bars) + 1)}/${autoMix.bars}`;
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [autoMix, engine]);
+
+  const startMix = () => {
+    if (!from || !to) return;
+    const res = engine.startAutoMix(from, to, { bars });
+    setMixMsg(res.ok ? null : res.reason);
+  };
 
   return (
     <div style={{
@@ -516,6 +585,7 @@ const MasterColumn = memo<{ onRender: () => void }>(({ onRender }) => {
           <span style={{ fontSize: 9, fontWeight: 700, color: 'var(--deck-b)', letterSpacing: '0.05em' }}>B</span>
         </div>
         <input
+          ref={xfRef}
           id="crossfader"
           type="range" min={0} max={1} step={0.005}
           value={crossfader}
@@ -524,6 +594,55 @@ const MasterColumn = memo<{ onRender: () => void }>(({ onRender }) => {
           className="crossfader-track"
           style={{ width: '100%', height: 20, padding: '8px 0' }}
         />
+      </div>
+
+      {/* Auto mix: phrase-aligned, tempo-matched, bass swap + equal-power sweep */}
+      <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 3 }}>
+        {autoMix ? (
+          <>
+            <button
+              onClick={() => engine.cancelAutoMix()}
+              title="Cancel the transition (both decks keep playing)"
+              style={{
+                width: '100%', padding: '6px 0', borderRadius: 8, fontSize: 10, fontWeight: 800, letterSpacing: '0.05em',
+                cursor: 'pointer', color: '#0a0a0f', background: 'linear-gradient(90deg, var(--accent), #22d3ee)', border: 'none',
+              }}
+            >■ CANCEL MIX</button>
+            <div style={{ height: 3, background: 'rgba(255,255,255,0.08)', borderRadius: 2, overflow: 'hidden' }}>
+              <div ref={barRef} style={{ height: '100%', width: '100%', transformOrigin: 'left', transform: 'scaleX(0)', background: '#22d3ee' }} />
+            </div>
+            <span ref={statusRef} style={{ fontSize: 9, color: 'var(--text-secondary)', textAlign: 'center', fontFamily: 'JetBrains Mono, monospace' }} />
+          </>
+        ) : (
+          <>
+            <button
+              onClick={startMix}
+              disabled={!canMix}
+              title={mixMsg ?? (canMix
+                ? `Mix ${from} into ${to} over ${bars} bars: ${to} enters on the OUTRO downbeat of ${from} (or the next 8-bar phrase), tempo-matched, with a bass swap halfway`
+                : 'Play one deck and load a track on the other')}
+              style={{
+                width: '100%', padding: '6px 0', borderRadius: 8, fontSize: 10, fontWeight: 800, letterSpacing: '0.05em',
+                cursor: canMix ? 'pointer' : 'default',
+                color: mixMsg ? '#ff4f6a' : canMix ? '#22d3ee' : 'var(--text-muted)',
+                background: canMix ? 'rgba(34,211,238,0.12)' : 'rgba(255,255,255,0.04)',
+                borderStyle: 'solid', borderWidth: 1,
+                borderColor: mixMsg ? 'rgba(255,79,106,0.5)' : canMix ? 'rgba(34,211,238,0.35)' : 'rgba(255,255,255,0.08)',
+              }}
+            >AUTO MIX{from && to ? ` ${from}→${to}` : ''}</button>
+            <div style={{ display: 'flex', gap: 3 }}>
+              {AUTO_MIX_BARS.map(n => (
+                <button key={n} onClick={() => setBars(n)} title={`Blend over ${n} bars`}
+                  style={{
+                    flex: 1, padding: '1px 0', borderRadius: 4, fontSize: 9, fontWeight: 700, cursor: 'pointer',
+                    background: bars === n ? 'rgba(34,211,238,0.2)' : 'transparent',
+                    color: bars === n ? '#22d3ee' : 'var(--text-muted)',
+                    borderStyle: 'solid', borderWidth: 1, borderColor: bars === n ? 'rgba(34,211,238,0.4)' : 'rgba(255,255,255,0.08)',
+                  }}>{n}</button>
+              ))}
+            </div>
+          </>
+        )}
       </div>
 
       <button

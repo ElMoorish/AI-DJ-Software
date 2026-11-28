@@ -248,3 +248,22 @@ def test_breakdown_at_equal_loudness_scores_low_energy():
     assert brk, [s["start_bar"] for s in out["sections"]]
     others = [s["energy"] for s in out["sections"] if s is not brk[0]]
     assert brk[0]["energy"] < min(others) - 0.3
+
+
+def test_regularize_constant_tempo_repairs_a_mistracked_intro():
+    truth = 1.81 + np.arange(400) * 60 / 128.0
+    noisy = truth + np.r_[np.array([60, -105, 80, -40, 95, -70, 30, -90, 50, -60, 40]) / 1000,
+                          np.tile([-0.002, 0.0, 0.002], 130)[:389]]
+    beats, regular, rms, outliers = structure.regularize_constant_tempo(noisy, 200.0)
+    assert regular and outliers >= 8 and rms < 0.003
+    assert beats[0] >= 0 and beats[-1] > 199.0
+    near = np.min(np.abs(beats[:, None] - truth[None, :30]), axis=0)
+    assert near.max() < 0.003                                   # the true intro beats are on the new grid
+
+
+def test_regularize_constant_tempo_keeps_a_real_tempo_change():
+    a = np.arange(64) * 0.5
+    b = a[-1] + (np.arange(64) + 1) * 60 / 132
+    beats = np.r_[a, b]
+    out, regular, _, _ = structure.regularize_constant_tempo(beats, 70.0)
+    assert not regular and np.array_equal(out, beats)

@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { AudioEngine } from '../../src/audio/webAudioEngine';
 import { DECLICK_SEC, SMOOTHING } from '../../src/audio/params';
+import { TEMPO_MAX } from '../../src/audio/sync';
 import { FakeAudioBuffer, FakeAudioContext, FakeBiquad, FakeGain, FakeParam } from './fakeAudio';
 
 const META = { track_id: 't1', title: 'Track', artist: 'Artist', bpm: 120, key_camelot: '8A' };
@@ -33,9 +34,10 @@ function chainFrom(ctx: FakeAudioContext) {
   const low = declick.outputs[0] as FakeBiquad;
   const mid = low.outputs[0] as FakeBiquad;
   const high = mid.outputs[0] as FakeBiquad;
-  const fader = high.outputs[0] as FakeGain;
+  const autoLow = high.outputs[0] as FakeBiquad;
+  const fader = autoLow.outputs[0] as FakeGain;
   const xfade = fader.outputs[0] as FakeGain;
-  return { src, declick, low, mid, high, fader, xfade };
+  return { src, declick, low, mid, high, autoLow, fader, xfade };
 }
 
 describe('AudioEngine loading and the PCM cache', () => {
@@ -157,7 +159,7 @@ describe('AudioEngine transport on the audio clock', () => {
     expect(engine.getPositionMs('A')).toBeCloseTo(12_345, 6);
   });
 
-  it('rate changes keep the playhead continuous and are smoothed', async () => {
+  it('rate changes keep the playhead continuous and are exact steps', async () => {
     loadFake(engine);
     await engine.play('A');
     ctx.currentTime = 10;
@@ -165,10 +167,11 @@ describe('AudioEngine transport on the audio clock', () => {
     expect(engine.getPositionMs('A')).toBeCloseTo(10_000, 6);
     ctx.currentTime = 20;
     expect(engine.getPositionMs('A')).toBeCloseTo(20_500, 6);
+    // Exact step anchored at the same context time as the position model.
     const rateParam = ctx.sources[0].playbackRate;
-    expect(rateParam.events.at(-1)).toMatchObject({ kind: 'setTargetAtTime', target: 1.05, tc: SMOOTHING.rate });
+    expect(rateParam.events.at(-1)).toEqual({ kind: 'setValueAtTime', value: 1.05, time: 10 });
     engine.setPlaybackRate('A', 5);                      // clamped
-    expect(engine.getDeck('A').playback_rate).toBe(1.1);
+    expect(engine.getDeck('A').playback_rate).toBe(TEMPO_MAX);
   });
 });
 

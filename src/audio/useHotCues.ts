@@ -71,13 +71,25 @@ export function useHotCues(deck: DeckId) {
     };
   }, [trackId, reload]);
 
-  /** Jump to a set cue, or create one at the playhead (beat-snapped unless `free`). */
+  // The engine needs the beat grid (quantised jumps, SYNC) and INTRO/OUTRO (auto-mix).
+  useEffect(() => {
+    const engine = getAudioEngine();
+    engine.setBeatGrid(deck, structure ? { bpm: structure.bpm, beats_ms: structure.beats_ms, downbeats_ms: structure.downbeats_ms } : null);
+  }, [deck, structure]);
+  useEffect(() => {
+    getAudioEngine().setTransitionPoints(deck, { introMs: cues[0]?.position_ms ?? null, outroMs: cues[7]?.position_ms ?? null });
+  }, [deck, cues, structure]);
+
+  /**
+   * Jump to a set cue on the next beat (next bar when synced), or create one at
+   * the playhead, beat-snapped. `free` (Alt): jump immediately / place exactly.
+   */
   const trigger = useCallback(async (slot: number, opts: { free?: boolean } = {}) => {
     const engine = getAudioEngine();
     if (!trackId || engine.getDeck(deck).load_status !== 'ready') return;
     const cue = cues[slot];
     if (cue) {
-      await engine.jumpTo(deck, cue.position_ms);
+      await engine.jumpTo(deck, cue.position_ms, { quantize: opts.free ? 'off' : 'auto' });
       return;
     }
     const pos = quantizeCue(engine.getPositionMs(deck), structure, opts.free);
