@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo, memo } from 'react';
 import { useStore } from '../../store';
-import { WaveformData } from '../../types';
-import WaveformCanvas from '../Waveform/WaveformCanvas';
+import { WaveformBins } from '../../audio/waveformData';
+import WaveformCanvas, { WaveCue } from '../Waveform/WaveformCanvas';
 import RenderModal from './RenderModal';
 import { DeckId, getAudioEngine } from '../../audio/webAudioEngine';
 import { useDeckFrame, useDeckState, useDeckValue, useMasterState } from '../../audio/useAudioEngine';
@@ -287,10 +287,12 @@ const smallBtn: React.CSSProperties = {
   cursor: 'pointer', lineHeight: 1,
 };
 
-const DeckPanel = memo<{ deck: DeckId; containerWidth: number }>(({ deck, containerWidth }) => {
+const DeckPanel = memo<{ deck: DeckId; containerWidth: number; waveHeight: number }>(({ deck, containerWidth, waveHeight }) => {
   const engine = getAudioEngine();
   const state = useDeckState(deck);
-  const [waveform, setWaveform] = useState<WaveformData | null>(null);
+  const [waveform, setWaveform] = useState<WaveformBins | null>(null);
+  const waveBoxRef = useRef<HTMLDivElement>(null);
+  const [waveWidth, setWaveWidth] = useState(0);
   const hotCues = useHotCues(deck);
 
   const isA = deck === 'A';
@@ -305,15 +307,22 @@ const DeckPanel = memo<{ deck: DeckId; containerWidth: number }>(({ deck, contai
   const knobSize = compact ? 32 : 40;
   const padX = compact ? 7 : 10;
 
+  // 16k-bin waveform from the decoded PCM, once the track is ready (cached per track).
   useEffect(() => {
-    if (!state.track_id) { setWaveform(null); return; }
+    if (!state.track_id || !ready) { setWaveform(null); return; }
     let alive = true;
-    setWaveform(null);
-    ipc.invoke('waveform:get', state.track_id)
-      .then((w: WaveformData) => { if (alive) setWaveform(w); })
-      .catch(() => { });
-    return () => { alive = false; };
-  }, [state.track_id]);
+    const t = setTimeout(() => { if (alive) setWaveform(engine.getWaveform(deck)); }, 0);
+    return () => { alive = false; clearTimeout(t); };
+  }, [state.track_id, ready, engine, deck]);
+
+  // The waveform fills its own box: measure it rather than guessing from the mixer width.
+  useEffect(() => {
+    const el = waveBoxRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(([e]) => setWaveWidth(Math.floor(e.contentRect.width)));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   // Stable handlers so memoised children never re-render for identity changes.
   const getPlayhead = useCallback(() => engine.getPositionMs(deck), [engine, deck]);
@@ -331,13 +340,17 @@ const DeckPanel = memo<{ deck: DeckId; containerWidth: number }>(({ deck, contai
     setSyncMsg(ok ? null : 'Tempos too far apart to sync (±16 %, or half/double time)');
   };
 
-  // Hot cues drawn on the waveform, coloured like their pads.
-  const waveformWithCues = useMemo<WaveformData | null>(() => {
-    if (!waveform) return null;
-    const cuePoints = hotCues.cues.flatMap(c => c ? [{ type: 'user' as const, position_ms: c.position_ms, label: c.label, color: c.color }] : []);
-    return { ...waveform, cue_points: cuePoints };
-  }, [waveform, hotCues.cues]);
-  const gridBpm = hotCues.structure?.bpm || state.bpm;
+  // Hot cues drawn on the waveform, coloured like their pads; the beat grid is the engine's
+  // (constant-tempo when steady), so ticks and drag-snapping match quantise and SYNC.
+  const waveCues = useMemo<(WaveCue | null)[]>(
+    () => hotCues.cues.map(c => c ? { slot: c.slot, positionMs: c.position_ms, label: c.label, color: c.color } : null),
+    [hotCues.cues]);
+  const grid = useMemo(() => engine.getBeatGrid(deck), [engine, deck, state.has_grid, state.track_id, hotCues.structure]);
+  const beatsMs = useMemo(() => grid?.beats_ms ?? [], [grid]);
+  const downbeatsMs = useMemo(() => grid?.downbeats_ms ?? [], [grid]);
+  const moveCue = hotCues.move;
+  // The canvas already snapped (to the engine grid); store exactly what was shown.
+  const onCueMove = useCallback((slot: number, ms: number) => { void moveCue(slot, ms, { free: true }); }, [moveCue]);
   const release = () => nudge(1);
 
   return (
@@ -426,17 +439,20 @@ const DeckPanel = memo<{ deck: DeckId; containerWidth: number }>(({ deck, contai
       </div>
 
       {/* Waveform */}
-      <div className="waveform-container" style={{ height: 64, flexShrink: 0 }}>
-        {waveformWithCues && ready ? (
+      <div ref={waveBoxRef} className="waveform-container" style={{ height: waveHeight, flexShrink: 0, overflow: 'hidden', borderRadius: 6 }}>
+        {waveform && ready && waveWidth > 0 ? (
           <WaveformCanvas
-            data={waveformWithCues}
-            width={containerWidth}
-            height={64}
-            playheadMs={0}
+            data={waveform}
+            width={waveWidth}
+            height={waveHeight}
+            beatsMs={beatsMs}
+            downbeatsMs={downbeatsMs}
+            cues={waveCues}
             getPlayheadMs={getPlayhead}
-            bpm={gridBpm}
             onSeek={onSeek}
+            onCueMove={onCueMove}
             label={deck}
+            accent={accentColor}
           />
         ) : (
           <div style={{
@@ -691,6 +707,7 @@ const MasterColumn = memo<{ onRender: () => void }>(({ onRender }) => {
 const MixerBar: React.FC = () => {
   const [showRender, setShowRender] = useState(false);
   const [containerWidth, setContainerWidth] = useState(400);
+  const [containerHeight, setContainerHeight] = useState(292);
   const containerRef = useRef<HTMLDivElement>(null);
   const activePlaylist = useStore(s => s.activePlaylist);
   const openRender = useCallback(() => setShowRender(true), []);
@@ -701,10 +718,14 @@ const MixerBar: React.FC = () => {
     const ro = new ResizeObserver(([entry]) => {
       const w = Math.floor(entry.contentRect.width / 2 - 60);
       setContainerWidth(Math.max(200, w));
+      setContainerHeight(Math.floor(entry.contentRect.height));
     });
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+
+  // The waveform takes whatever height the splitter gives the mixer, beyond the controls.
+  const waveHeight = Math.max(48, Math.min(420, containerHeight - 208));
 
   return (
     <>
@@ -714,9 +735,9 @@ const MixerBar: React.FC = () => {
         ref={containerRef}
         style={{ height: '100%', display: 'flex', alignItems: 'stretch', padding: '10px 12px', gap: 10 }}
       >
-        <DeckPanel deck="A" containerWidth={containerWidth} />
+        <DeckPanel deck="A" containerWidth={containerWidth} waveHeight={waveHeight} />
         <MasterColumn onRender={openRender} />
-        <DeckPanel deck="B" containerWidth={containerWidth} />
+        <DeckPanel deck="B" containerWidth={containerWidth} waveHeight={waveHeight} />
       </div>
     </>
   );

@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { useStore } from './store';
 import LibraryView from './components/Library/LibraryView';
 import PlaylistView from './components/Playlist/PlaylistView';
@@ -22,6 +22,11 @@ const IconSettings = () => (
   </svg>
 );
 
+const MIXER_HEIGHT_KEY = 'aidj.mixerHeight';
+const MIXER_DEFAULT = 292;
+const MIXER_MIN = 260;
+const MIXER_MAX_FRAC = 0.75;
+
 const App: React.FC = () => {
   // Granular selectors: App must not re-render on unrelated store changes.
   const activeRoute = useStore(s => s.activeRoute);
@@ -32,6 +37,33 @@ const App: React.FC = () => {
   useEffect(() => {
     console.log('[REACT DOM] App component mounted successfully. Active route:', activeRoute);
   }, []);
+
+  // Draggable splitter between the library and the mixer; height persisted.
+  const [mixerHeight, setMixerHeight] = useState(() => {
+    const saved = Number(localStorage.getItem(MIXER_HEIGHT_KEY));
+    return Number.isFinite(saved) && saved > 0 ? saved : MIXER_DEFAULT;
+  });
+  const clampMixer = useCallback((h: number) => Math.round(Math.max(MIXER_MIN, Math.min(window.innerHeight * MIXER_MAX_FRAC, h))), []);
+  const startResize = useCallback((e: React.MouseEvent) => {
+    e.preventDefault();
+    const startY = e.clientY, startH = mixerHeight;
+    let latest = startH;
+    const move = (ev: MouseEvent) => { latest = clampMixer(startH + (startY - ev.clientY)); setMixerHeight(latest); };
+    const up = () => {
+      window.removeEventListener('mousemove', move);
+      window.removeEventListener('mouseup', up);
+      document.body.style.cursor = '';
+      localStorage.setItem(MIXER_HEIGHT_KEY, String(latest));
+    };
+    document.body.style.cursor = 'row-resize';
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up);
+  }, [mixerHeight, clampMixer]);
+  useEffect(() => {
+    const onResize = () => setMixerHeight(h => clampMixer(h));
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [clampMixer]);
 
   const navItems = [
     { id: 'library', label: 'Library', icon: <IconLibrary /> },
@@ -157,8 +189,19 @@ const App: React.FC = () => {
       </div>
 
       {/* ── Mixer bar — fixed bottom ── */}
+      {/* Splitter: drag to resize the mixer (double-click resets) */}
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize mixer"
+        title="Drag to resize the mixer · double-click to reset"
+        onMouseDown={startResize}
+        onDoubleClick={() => { setMixerHeight(MIXER_DEFAULT); localStorage.setItem(MIXER_HEIGHT_KEY, String(MIXER_DEFAULT)); }}
+        className="mixer-splitter"
+        style={{ height: 6, cursor: 'row-resize', flexShrink: 0, background: 'transparent', marginBottom: -3, marginTop: -3, position: 'relative', zIndex: 5 }}
+      />
       <footer style={{
-        height: 292, // room for the 8 hot-cue pads per deck
+        height: mixerHeight, // waveforms grow with the mixer (see MixerBar)
         background: 'var(--bg-surface)',
         borderTop: '1px solid var(--border)',
         flexShrink: 0,

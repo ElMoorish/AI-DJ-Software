@@ -485,3 +485,19 @@ input[type="range"]:hover::-webkit-slider-thumb {
 [title] {
   cursor: default;
 }
+/* Mixer splitter (App.tsx): a thin accent line on hover/drag */
+.mixer-splitter::after {
+  content: '';
+  position: absolute;
+  left: 0; right: 0; top: 2px; height: 2px;
+  background: transparent;
+  transition: background 0.15s;
+}
+.mixer-splitter:hover::after { background: var(--accent); }
+
+/* Library column resizer (LibraryTable.tsx) */
+.col-resizer {
+  position: absolute; top: 0; right: 0; width: 6px; height: 100%;
+  cursor: col-resize; user-select: none; touch-action: none;
+}
+.col-resizer:hover, .col-resizer.is-resizing { background: var(--accent); opacity: 0.6; }

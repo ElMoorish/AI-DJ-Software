@@ -14,6 +14,7 @@ import StemView from '../Waveform/StemView';
 import { getAudioEngine } from '../../audio/webAudioEngine';
 
 const ipc = (window as any).electron;
+const COLUMN_SIZES_KEY = 'aidj.libraryColumns';
 
 // ── Context Menu ───────────────────────────────────────────────────────────
 interface ContextMenuProps {
@@ -173,6 +174,11 @@ const SimilarDrawer: React.FC<SimilarDrawerProps> = ({ sourceTrack, onClose }) =
 const LibraryTable: React.FC = () => {
   const { tracks } = useStore();
   const [sorting, setSorting] = useState<SortingState>([]);
+  // Excel-style resizable columns; widths persist across sessions.
+  const [columnSizing, setColumnSizing] = useState<Record<string, number>>(() => {
+    try { return JSON.parse(localStorage.getItem(COLUMN_SIZES_KEY) ?? '{}') ?? {}; } catch { return {}; }
+  });
+  useEffect(() => { localStorage.setItem(COLUMN_SIZES_KEY, JSON.stringify(columnSizing)); }, [columnSizing]);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; track: Track } | null>(null);
   const [similarDrawer, setSimilarDrawer] = useState<Track | null>(null);
   const [stemTrackId, setStemTrackId] = useState<string | null>(null);
@@ -190,6 +196,7 @@ const LibraryTable: React.FC = () => {
   const columns = useMemo<ColumnDef<Track>[]>(() => [
     {
       id: 'select',
+      enableResizing: false,
       header: () => <span className="sr-only">Select</span>,
       size: 40,
       cell: ({ row }) => (
@@ -321,6 +328,7 @@ const LibraryTable: React.FC = () => {
     },
     {
       id: 'actions',
+      enableResizing: false,
       header: '',
       size: 36,
       cell: ({ row }) => (
@@ -339,8 +347,12 @@ const LibraryTable: React.FC = () => {
   const table = useReactTable({
     data: tracks,
     columns,
-    state: { sorting },
+    state: { sorting, columnSizing },
     onSortingChange: setSorting,
+    onColumnSizingChange: setColumnSizing,
+    columnResizeMode: 'onChange',
+    enableColumnResizing: true,
+    defaultColumn: { minSize: 48, maxSize: 900 },
     getCoreRowModel: getCoreRowModel(),
     getSortedRowModel: getSortedRowModel(),
   });
@@ -406,12 +418,24 @@ const LibraryTable: React.FC = () => {
                     return (
                       <div
                         key={header.id}
-                        className="px-4 py-3 text-[11px] font-bold text-text-muted uppercase tracking-wider cursor-pointer hover:text-white select-none overflow-hidden text-ellipsis whitespace-nowrap flex items-center shrink-0"
+                        className="relative px-4 py-3 text-[11px] font-bold text-text-muted uppercase tracking-wider cursor-pointer hover:text-white select-none overflow-hidden text-ellipsis whitespace-nowrap flex items-center shrink-0"
                         style={{ width: size, minWidth: size, maxWidth: size }}
                         onClick={header.column.getToggleSortingHandler()}
                       >
                         {flexRender(header.column.columnDef.header, header.getContext())}
                         {header.column.getIsSorted() === 'asc' ? ' ↑' : header.column.getIsSorted() === 'desc' ? ' ↓' : ''}
+                        {header.column.getCanResize() && (
+                          <div
+                            role="separator"
+                            aria-label={`Resize ${header.column.id} column`}
+                            title="Drag to resize · double-click to reset"
+                            onMouseDown={header.getResizeHandler()}
+                            onTouchStart={header.getResizeHandler()}
+                            onClick={e => e.stopPropagation()}
+                            onDoubleClick={e => { e.stopPropagation(); header.column.resetSize(); }}
+                            className={`col-resizer${header.column.getIsResizing() ? ' is-resizing' : ''}`}
+                          />
+                        )}
                       </div>
                     );
                   })}

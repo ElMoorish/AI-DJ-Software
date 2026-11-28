@@ -45,6 +45,7 @@ import {
   BeatGrid, TEMPO_MAX, TEMPO_MIN, TransitionPlan, barIndexAt, beatIndexAt, beatInBar, ctxAtPos,
   PllState, isUsableGrid, matchTempo, msAtBarIndex, msAtBeatIndex, planTransition, pllStep, regularizeGrid, wrapPhase,
 } from './sync';
+import { WaveformBins, computeWaveform } from './waveformData';
 import {
   PitchShifter, PitchShifterFactory, createSignalsmithShifter, keyLockEngaged, semitonesForRate,
 } from './keyLock';
@@ -257,6 +258,8 @@ export class AudioEngine {
   private autoMixTimer: ReturnType<typeof setTimeout> | null = null;
   private pllTimer: ReturnType<typeof setInterval> | null = null;
   private readonly shifterFactory: PitchShifterFactory | null;
+  /** 16k-bin waveform summaries per track id (small: ~200 KB each). */
+  private readonly waveforms = new Map<string, WaveformBins>();
   private keyLockReady: Promise<void> = Promise.resolve();
   private keyLockAvailable = false;
   /** Constant key-lock stage delay applied to every deck (s). */
@@ -516,6 +519,29 @@ export class AudioEngine {
     const ch = this.channels()[deck];
     ch.introMs = pts.introMs;
     ch.outroMs = pts.outroMs;
+  }
+
+  /** The deck's beat grid as used for quantise/SYNC (constant-tempo when the track is steady). */
+  getBeatGrid(deck: DeckId): BeatGrid | null {
+    return this.decks?.[deck].grid ?? null;
+  }
+
+  /**
+   * 16,000-bin waveform (peak, RMS, brightness) of the track loaded on `deck`,
+   * computed from its decoded PCM on first request and cached per track.
+   */
+  getWaveform(deck: DeckId): WaveformBins | null {
+    const ch = this.decks?.[deck];
+    const id = ch?.meta?.track_id;
+    if (!ch || !ch.buffer || !id) return null;
+    let w = this.waveforms.get(id);
+    if (!w) {
+      const chans = Array.from({ length: ch.buffer.numberOfChannels }, (_, i) => ch.buffer!.getChannelData(i));
+      w = computeWaveform(chans, ch.buffer.sampleRate);
+      this.waveforms.set(id, w);
+      if (this.waveforms.size > 16) this.waveforms.delete(this.waveforms.keys().next().value as string);
+    }
+    return w;
   }
 
   /** The audio clock (s), for UI progress displays. */
