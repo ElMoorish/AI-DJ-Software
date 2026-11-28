@@ -34,6 +34,8 @@ export interface RenderOptions {
 
 export interface RenderReport {
     masterBpm: number;
+    /** Leading silence of the first track that was skipped (mix time 0 = this point). */
+    startSkippedMs?: number;
     durationMs: number;
     tracks: { title: string; artist: string; startMs: number; takeoverMs: number; rate: number; tempoMatched: boolean; gainDb: number; grid?: GridLock }[];
     transitions: { from: string; to: string; atMs: number; bars: number; lengthMs: number; swapAtMs: number }[];
@@ -93,8 +95,8 @@ export function decodeRegion(file: string, startMs: number, endMs: number, rate:
 /** FFmpeg encoder fed with interleaved Float32 on stdin; resolves when the file is written. */
 function startEncoder(output: string, format: RenderFormat, quality: RenderQuality, sr: number) {
     const args = ['-y', '-v', 'error', '-f', 'f32le', '-ar', String(sr), '-ac', '2', '-i', 'pipe:0',
-        // Brick-wall safety only (tracks are loudness-matched): −1 dB, so MP3 decoding stays under 0 dBTP.
-        '-af', `aresample=${sr * 4},alimiter=limit=0.89:attack=5:release=60:level=0,aresample=${sr}`,   // 4× oversampled ≈ true peak
+        // Brick-wall safety only (tracks are loudness-matched): −1.5 dB, so MP3 decoding stays under 0 dBTP.
+        '-af', `aresample=${sr * 4},alimiter=limit=0.84:attack=5:release=60:level=0,aresample=${sr}`,   // 4× oversampled ≈ true peak
         ...QUALITY_SETTINGS[format][quality], output];
     const proc = spawn('ffmpeg', args, { stdio: ['pipe', 'ignore', 'pipe'] });
     lowPriority(proc.pid);
@@ -115,7 +117,13 @@ function startEncoder(output: string, format: RenderFormat, quality: RenderQuali
     return { write, end, frames: () => frames, kill: () => proc.kill() };
 }
 
-export interface GridLock { bpmFrom: number; bpmTo: number; shiftMs: number; sharpness: number; /** post-stretch correction */ residualMs?: number }
+export interface GridLock {
+    bpmFrom: number; bpmTo: number; sharpness: number;
+    /** Kick's sharpest rise relative to the grid line (measured, not applied). */
+    peakMs?: number;
+    /** Post-stretch correction applied. */
+    residualMs?: number;
+}
 
 /** Accept a refined tempo only when it folds clearly sharper than the analysed one. */
 const TEMPO_GAIN_MIN = 1.05;
@@ -125,9 +133,11 @@ const PHASE_SHARPNESS_MIN = 1.6;
 const PHASE_AGREEMENT_MIN = 0.7;
 
 /**
- * Beat-grid lock: fold each track's kick over the whole track, fix small tempo
- * errors and put the grid line on the kick, so every track's kick lands on the
- * same master grid line in the overlaps.
+ * Beat-grid check before planning. The analysis puts each grid line on the kick's
+ * attack (sidecar `lock_kick_grid`) and is the only source of truth for phase: a
+ * second opinion here once moved a track onto a syncopated hit a quarter-beat away.
+ * This pass only fixes a clearly wrong tempo, and records where the kick's sharpest
+ * rise sits so the post-stretch check can tell what the stretcher moved.
  */
 export async function lockGrid(t: RenderTrack, sr: number): Promise<{ track: RenderTrack; lock?: GridLock }> {
     if (!(t.bpm && t.bpm > 0) || t.first_downbeat_ms == null) return { track: t };
@@ -136,30 +146,43 @@ export async function lockGrid(t: RenderTrack, sr: number): Promise<{ track: Ren
     const { env, frameMs } = kickEnvelope(x, sr);
     const k = refineKickGrid(env, frameMs, t.bpm);
     const bpm = k.sharpness >= k.gridSharpness * TEMPO_GAIN_MIN ? k.bpm : t.bpm;
-    const beat = 60_000 / bpm;
-    const maxShift = k.agreement >= PHASE_AGREEMENT_MIN ? beat / 2 : beat / 4;
-    const shift = k.sharpness >= PHASE_SHARPNESS_MIN && Math.abs(k.phaseMs) <= maxShift ? k.phaseMs : 0;
+    const clear = k.sharpness >= PHASE_SHARPNESS_MIN && k.agreement >= PHASE_AGREEMENT_MIN;
     return {
-        track: { ...t, bpm, first_downbeat_ms: fd + shift },
-        lock: { bpmFrom: t.bpm, bpmTo: Math.round(bpm * 1000) / 1000, shiftMs: Math.round(shift * 10) / 10, sharpness: Math.round(k.sharpness * 100) / 100 },
+        track: { ...t, bpm, first_downbeat_ms: fd, kick_peak_ms: clear ? k.phaseMs : undefined },
+        lock: {
+            bpmFrom: t.bpm, bpmTo: Math.round(bpm * 1000) / 1000, sharpness: Math.round(k.sharpness * 100) / 100,
+            peakMs: clear ? Math.round(k.phaseMs * 10) / 10 : undefined,
+        },
     };
+}
+
+/** Silence before the first audible sample (−45 dBFS), when longer than 250 ms; else 0. */
+export function leadingSilenceFrames(x: Float32Array, sr: number): number {
+    const thr = 10 ** (-45 / 20);
+    let f = 0;
+    while (f < x.length / 2 && Math.abs(x[2 * f]) < thr && Math.abs(x[2 * f + 1]) < thr) f++;
+    if (f >= x.length / 2) return 0;
+    return f / sr > 0.25 ? Math.max(0, f - Math.round(0.005 * sr)) : 0;
 }
 
 interface Deck { p: PlannedTrack; buf: Float32Array; gain: number; residualMs: number }
 
-/** Largest post-stretch correction (the stretcher smears low kicks by a few tens of ms). */
+/** Largest post-stretch correction (the stretcher moves low kicks by a few tens of ms). */
 const MAX_RESIDUAL_MS = 60;
 
 async function loadDeck(p: PlannedTrack, sr: number, beatMs: number, lockGrids: boolean): Promise<Deck> {
     let buf = await decodeRegion(p.input.file_path, p.srcStartMs, p.srcEndMs, p.rate, sr);
     let residualMs = 0;
-    if (lockGrids && p.tempoMatched && beatMs > 0) {
-        // Frame 0 is a grid bar line: re-measure the kick as it will be heard (stretched)
-        // and move the audio so it lands on the master grid.
+    const expected = p.input.kick_peak_ms;
+    if (lockGrids && p.tempoMatched && beatMs > 0 && expected != null && Math.abs(p.rate - 1) > 1e-6) {
+        // Frame 0 is a grid bar line: re-measure the kick as it will be heard (stretched) and
+        // undo whatever the stretcher moved, relative to where it was before stretching.
         const { env, frameMs } = kickEnvelope(buf, sr);
         const ph = clearKickPhase(env, frameMs, beatMs);
-        if (ph && ph.agreement >= PHASE_AGREEMENT_MIN && Math.abs(ph.phaseMs) <= MAX_RESIDUAL_MS) {
-            residualMs = ph.phaseMs;
+        let moved = ph ? ph.phaseMs - expected / p.rate : 0;
+        moved -= Math.round(moved / beatMs) * beatMs;
+        if (ph && ph.agreement >= PHASE_AGREEMENT_MIN && Math.abs(moved) <= MAX_RESIDUAL_MS) {
+            residualMs = moved;
             const d = Math.round((residualMs / 1000) * sr);
             if (d > 0) buf = buf.subarray(d * 2);
             else if (d < 0) { const padded = new Float32Array(buf.length - d * 2); padded.set(buf, -d * 2); buf = padded; }
@@ -230,11 +253,14 @@ export async function renderMix(opts: RenderOptions): Promise<RenderReport> {
         onProgress?.(20, tracks[0].title);
         const beatMs = plan.barMs / 4;
         let cur = await loadDeck(plan.tracks[0], sr, beatMs, lockGrids);
-        // 5 ms fade-in so the first sample never clicks.
-        const head = slice(cur, 0, Math.round(0.005 * sr));
+        // No dead air at the start: skip the first track's leading silence (the timeline and
+        // report are shifted to match), then a 5 ms fade-in so the first sample never clicks.
+        const lead = leadingSilenceFrames(cur.buf, sr);
+        const head = slice(cur, lead, lead + Math.round(0.005 * sr));
         for (let f = 0; f < head.length / 2; f++) { const g = f / (head.length / 2); head[2 * f] *= g; head[2 * f + 1] *= g; }
         await enc.write(head);
-        let pos = head.length / 2;
+        let pos = lead + head.length / 2;
+        const skipMs = (lead / sr) * 1000;
 
         for (let i = 0; i < plan.tracks.length; i++) {
             const p = cur.p;
@@ -269,6 +295,11 @@ export async function renderMix(opts: RenderOptions): Promise<RenderReport> {
         onProgress?.(97, 'Finishing...');
         await enc.end();
         report.durationMs = Math.round((enc.frames() / sr) * 1000);
+        if (skipMs > 0) {
+            for (const t of report.tracks) { t.startMs = Math.max(0, t.startMs - skipMs); t.takeoverMs = Math.max(0, t.takeoverMs - skipMs); }
+            for (const t of report.transitions) { t.atMs = Math.round(t.atMs - skipMs); t.swapAtMs = Math.round(t.swapAtMs - skipMs); }
+            report.startSkippedMs = Math.round(skipMs);
+        }
         onProgress?.(100, '');
         return report;
     } catch (err: any) {

@@ -24,6 +24,11 @@ export interface MixTrackInput {
     beat_in_ms?: number;
     /** Requested length of the transition into the next track. */
     transition_ms: number;
+    /**
+     * Render-internal: where the kick's sharpest rise sits relative to the grid line,
+     * measured before stretching (the post-stretch check compares against it).
+     */
+    kick_peak_ms?: number;
 }
 
 export interface PlannedTrack {

@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { foldTempo, masterTempo, planMix, snapToBar, MixTrackInput } from '../../src-electron/audio/mixPlan';
 import { LowPassLR4, transitionGains, loudnessGain, kickEnvelope, refineKickGrid } from '../../src-electron/audio/mixDsp';
 import { buildCueSheet } from '../../src-electron/playlist/exporter';
+import { leadingSilenceFrames } from '../../src-electron/audio/render';
 
 const track = (o: Partial<MixTrackInput>): MixTrackInput => ({
     title: 'T', artist: 'A', file_path: 'x.mp3', duration_ms: 300_000, bpm: 125, first_downbeat_ms: 500,
@@ -143,6 +144,15 @@ describe('mix DSP', () => {
         // the envelope peaks a few ms into the kick's rise
         expect(g.phaseMs).toBeGreaterThan(30);
         expect(g.phaseMs).toBeLessThan(45);
+    });
+
+    it('skips more than 250 ms of leading silence, keeping 5 ms before the first sound', () => {
+        const sr = 1000, x = new Float32Array(2 * 3000);
+        for (let f = 1200; f < 3000; f++) { x[2 * f] = 0.5; x[2 * f + 1] = 0.5; }
+        expect(leadingSilenceFrames(x, sr)).toBe(1195);
+        const short = new Float32Array(2 * 3000); for (let f = 200; f < 3000; f++) short[2 * f] = 0.5;
+        expect(leadingSilenceFrames(short, sr)).toBe(0);
+        expect(leadingSilenceFrames(new Float32Array(2000), sr)).toBe(0);    // all silent: nothing skipped
     });
 
     it('cue sheet can use the renderer\'s exact positions', () => {
