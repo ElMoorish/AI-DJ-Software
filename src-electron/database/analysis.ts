@@ -89,7 +89,11 @@ export class AnalysisManager {
       await this.db.run('UPDATE tracks SET is_analyzed = 1, analyzed_at = ? WHERE track_id = ?',
         [new Date().toISOString(), trackId]);
 
-      // Update Vector Store
+      // Embedding: stored in SQLite (always), and in Qdrant when that server is running.
+      if (Array.isArray(embedding) && embedding.length === 512 && embedding.some((v: number) => v !== 0)) {
+        await this.db.run('INSERT OR REPLACE INTO embeddings (track_id, embedding_json, updated_at) VALUES (?, ?, ?)',
+          [trackId, JSON.stringify(embedding.map((v: number) => Math.round(v * 1e5) / 1e5)), new Date().toISOString()]);
+      }
       if (Array.isArray(embedding) && embedding.length === 512) {
         await this.vectorStore.upsert(trackId, embedding, {
           bpm: features.bpm,

@@ -42,6 +42,8 @@ export interface SetRequest {
   excludeIds?: string[];
   /** Target energy (0–1, relative) at position 0…1 of the set. */
   energyTarget?: (fraction: number) => number;
+  /** Length of a mix of these tracks in this order (the renderer's plan); default: INTRO→OUTRO spans. */
+  lengthOf?: (tracks: SetCandidate[]) => number;
 }
 
 export interface SetResult {
@@ -132,7 +134,9 @@ const inWindow = (c: SetCandidate, tempo: number) => Math.abs(foldTempo(c.bpm, t
 
 function edgeScore(a: SetCandidate, b: SetCandidate, tempo: number): number {
   const ta = foldTempo(a.bpm, tempo), tb = foldTempo(b.bpm, tempo);
-  return keyScore(a.key, b.key) - 10 * Math.abs(Math.log(tb / ta)) + 0.2 * cosine(a.embedding, b.embedding);
+  const k = keyScore(a.key, b.key);
+  // A key clash costs more than a good match earns: avoided whenever another track exists.
+  return (k === 0 ? -0.6 : k) - 10 * Math.abs(Math.log(tb / ta)) + 0.2 * cosine(a.embedding, b.embedding);
 }
 
 /** Energy target at each position, mapped onto the energies the chosen tracks actually have. */
@@ -241,25 +245,118 @@ export function buildSet(all: SetCandidate[], req: SetRequest): SetResult {
   const missingSeeds = (req.seedIds ?? []).filter(id => !seeds.some(s => s.id === id));
   if (missingSeeds.length) notes.push(`${missingSeeds.length} seed track(s) left out: outside the tempo window or without a beat grid`);
 
-  const ranked = (tier: number) => inRange.filter(c => gridTier(c.grid) === tier && !seeds.includes(c));
-  const pool: SetCandidate[] = [...seeds];
   const target = req.durationMs;
-  const length = (ts: SetCandidate[]) => ts.reduce((s, t) => s + playMs(t), 0);
-  const centroid = seeds.find(s => s.embedding)?.embedding ?? null;
-  const rank = (c: SetCandidate) => quality(c) + 0.3 * (1 - Math.abs(foldTempo(c.bpm, tempo) / tempo - 1) / TEMPO_WINDOW) + 0.3 * cosine(centroid, c.embedding);
-  for (const tier of [2, 1, 0]) {
-    const cands = ranked(tier).sort((a, b) => rank(b) - rank(a));
-    if (tier < 2 && cands.length && length(pool) < target) notes.push(tier === 1
-      ? 'Some tracks have a regular grid that is not locked to a kick'
-      : 'Some tracks have no steady grid (tracker beats only): transitions may drift');
-    for (const c of cands) {
-      if (length(pool) >= target) break;
-      pool.push(c);
-    }
-    if (length(pool) >= target) break;
-  }
-  if (pool.length < 2) throw new Error(`Not enough tracks around ${tempo.toFixed(1)} BPM to build a mix (found ${pool.length}).`);
-  if (length(pool) < target * 0.9) notes.push(`Only ${pool.length} tracks fit the tempo window: the mix is about ${Math.round(length(pool) / 60000)} min, not ${Math.round(target / 60000)}`);
+  const lengthOf = req.lengthOf ?? ((ts: SetCandidate[]) => ts.reduce((sum, t) => sum + playMs(t), 0));
 
-  return { tracks: orderSet(pool, tempo, req), tempo, window, notes };
+  // Choice pool: kick-locked grids first; lower tiers only when the locked ones leave too
+  // little room to choose (1.5 x the mix length).
+  const pool: SetCandidate[] = [];
+  for (const tier of [2, 1, 0]) {
+    if (pool.length && lengthOf([...seeds, ...pool]) >= target * 1.5) break;
+    pool.push(...inRange.filter(c => gridTier(c.grid) === tier && !seeds.includes(c)));
+  }
+  const everyone = [...seeds, ...pool];
+  if (everyone.length < 2) throw new Error(`Not enough tracks around ${tempo.toFixed(1)} BPM to build a mix (found ${everyone.length}).`);
+
+  const centroid = seeds.find(c => c.embedding)?.embedding ?? null;
+  const merit = (c: SetCandidate) => quality(c) + 0.3 * (1 - Math.abs(foldTempo(c.bpm, tempo) / tempo - 1) / TEMPO_WINDOW) + 0.3 * cosine(centroid, c.embedding);
+  // Energy targets on the pool's own energy range (10th to 90th percentile).
+  const es = everyone.map(c => c.energy).filter((e): e is number => e != null).sort((a, b) => a - b);
+  const eLo = es[Math.floor(es.length * 0.1)] ?? 0, eHi = es[Math.floor(es.length * 0.9)] ?? 0;
+  const useEnergy = !!req.energyTarget && es.length >= everyone.length * 0.6 && eHi - eLo >= 0.03;
+  const probe = [0, 0.25, 0.5, 0.75, 1].map(f => (req.energyTarget ? req.energyTarget(f) : 0));
+  const rLo = Math.min(...probe), rHi = Math.max(...probe);
+  const targetAt = (f: number) => (rHi - rLo < 1e-6 ? (eLo + eHi) / 2 : eLo + ((req.energyTarget!(f) - rLo) / (rHi - rLo)) * (eHi - eLo));
+  const nodeAt = (c: SetCandidate, f: number) => (useEnergy && c.energy != null ? -4 * Math.abs(c.energy - targetAt(f)) : 0);
+  const QUALITY_WEIGHT = 0.5;
+  const total = (seq: SetCandidate[]) => {
+    let v = 0;
+    for (let k = 0; k < seq.length; k++) {
+      v += QUALITY_WEIGHT * merit(seq[k]) + nodeAt(seq[k], seq.length > 1 ? k / (seq.length - 1) : 0);
+      if (k + 1 < seq.length) v += edgeScore(seq[k], seq[k + 1], tempo);
+    }
+    return v;
+  };
+
+  // Grow a path from a start track until the mix is long enough, always to the track that
+  // mixes best from the last one; then improve it (replace with an unused track, move, drop).
+  const grow = (start: SetCandidate[]) => {
+    const seq = start.slice();
+    const used = new Set(seq.map(c => c.id));
+    while (lengthOf(seq) < target) {
+      const last = seq[seq.length - 1], f = Math.min(1, lengthOf(seq) / target);
+      let best: SetCandidate | null = null, bv = -Infinity;
+      for (const c of everyone) {
+        if (used.has(c.id)) continue;
+        const v = edgeScore(last, c, tempo) + nodeAt(c, f) + QUALITY_WEIGHT * merit(c);
+        if (v > bv) { bv = v; best = c; }
+      }
+      if (!best) break;
+      seq.push(best); used.add(best.id);
+    }
+    return seq;
+  };
+  const fixed = seeds.length ? 1 : 0;
+  const mustKeep = new Set(seeds.map(c => c.id));
+  const improve = (start: SetCandidate[]) => {
+    let seq = start, cur = total(seq);
+    for (let pass = 0; pass < 60; pass++) {
+      let improved = false;
+      for (let a = fixed; a < seq.length; a++) {
+        if (mustKeep.has(seq[a].id)) continue;
+        for (const u of everyone) {
+          if (seq.includes(u)) continue;
+          const cand = seq.slice(); cand[a] = u;
+          if (lengthOf(cand) < Math.min(target, lengthOf(seq))) continue;
+          const v = total(cand);
+          if (v > cur + 1e-9) { seq = cand; cur = v; improved = true; }
+        }
+      }
+      for (let a = fixed; a < seq.length; a++) for (let b = fixed; b < seq.length; b++) {
+        if (a === b) continue;
+        const cand = seq.slice(); const [x] = cand.splice(a, 1); cand.splice(b, 0, x);
+        const v = total(cand);
+        if (v > cur + 1e-9) { seq = cand; cur = v; improved = true; }
+      }
+      // Drop a track whose removal keeps the length and helps (e.g. one bad key between two).
+      for (let a = fixed; a < seq.length && seq.length > 3; a++) {
+        if (mustKeep.has(seq[a].id)) continue;
+        const cand = seq.slice(); cand.splice(a, 1);
+        if (lengthOf(cand) < target) continue;
+        const v = total(cand);
+        if (v > cur + 1e-9) { seq = cand; cur = v; improved = true; }
+      }
+      if (!improved) break;
+    }
+    return seq;
+  };
+
+  // Starts: the best tracks overall plus the best track of each key, so a strong but
+  // isolated group of keys cannot trap the search.
+  const byMerit = [...everyone].sort((a, b) => merit(b) - merit(a));
+  const startSet = new Map<string, SetCandidate>();
+  for (const c of byMerit.slice(0, 6)) startSet.set(c.id, c);
+  const seenKeys = new Set<string>();
+  for (const c of byMerit) if (!seenKeys.has(c.key ?? '?')) { seenKeys.add(c.key ?? '?'); startSet.set(c.id, c); }
+  const starts = seeds.length ? [seeds] : [...startSet.values()].map(c => [c]);
+  let bestSeq: SetCandidate[] = [], bestV = -Infinity;
+  for (const st of starts) {
+    const seq = improve(grow(st));
+    const v = total(seq);
+    if (v > bestV) { bestV = v; bestSeq = seq; }
+  }
+  // Exact order for the chosen tracks when the set is small enough.
+  if (bestSeq.length <= EXACT_ORDER_MAX) {
+    const ordered = orderSet(bestSeq, tempo, { ...req, energyTarget: useEnergy ? targetAt : undefined, seedIds: seeds.length ? [seeds[0].id] : undefined });
+    if (total(ordered) >= bestV - 1e-9) bestSeq = ordered;
+  }
+
+  if (bestSeq.some(c => gridTier(c.grid) < 2)) notes.push(bestSeq.some(c => gridTier(c.grid) === 0)
+    ? 'Some tracks have no steady grid (tracker beats only): their transitions may drift'
+    : 'Some tracks have a grid that is not locked to a kick (or not yet rated: re-analyse them)');
+  const len = lengthOf(bestSeq);
+  if (len < target * 0.95) notes.push(`Only ${bestSeq.length} tracks fit the tempo window: the mix is about ${Math.round(len / 60000)} min, not ${Math.round(target / 60000)}`);
+  const clashes = bestSeq.slice(1).filter((c, k) => keyScore(bestSeq[k].key, c.key) === 0).length;
+  if (clashes) notes.push(`${clashes} transition(s) between incompatible keys: no compatible track was available`);
+  return { tracks: bestSeq, tempo, window, notes };
 }

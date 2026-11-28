@@ -78,6 +78,18 @@ describe('set builder', () => {
     expect(orderScore(o, 125, null)).toBeGreaterThan(orderScore(ts, 125, null));
   });
 
+  it('chooses tracks that chain in key, and fills the length its length function reports', () => {
+    // 6 tracks on a compatible chain, 6 that clash with everything around them.
+    const chain = ['5A', '6A', '6B', '7B', '7A', '8A'].map(key => cand({ key }));
+    const odd = ['11B', '2A', '12B', '3B', '1A', '10B'].map(key => cand({ key, grid: { ...locked, sharpness: 3.3 } }));
+    const minutes = (ts: SetCandidate[]) => ts.length * 4 * 60_000;   // every track adds exactly 4 min
+    const r = buildSet([...odd, ...chain], { durationMs: 20 * 60_000, lengthOf: minutes });
+    expect(minutes(r.tracks)).toBeGreaterThanOrEqual(20 * 60_000);
+    expect(r.tracks.length).toBe(5);
+    for (let i = 0; i + 1 < r.tracks.length; i++) expect(keyScore(r.tracks[i].key, r.tracks[i + 1].key)).toBeGreaterThan(0);
+    expect(r.notes.join(' ')).not.toMatch(/incompatible/);
+  });
+
   it('explains what it could not do', () => {
     expect(() => buildSet([cand({}), cand({ bpm: 0 })], { durationMs: 60_000 })).toThrow(/Only 1 tracks/);
     const few = buildSet([cand({}), cand({}), cand({})], { durationMs: 60 * 60_000 });

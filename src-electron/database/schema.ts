@@ -168,6 +168,14 @@ CREATE TABLE IF NOT EXISTS track_structure (
     analyzed_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
+-- 512-dim audio embedding per track (similarity), kept here so it works without the
+-- optional Qdrant server.
+CREATE TABLE IF NOT EXISTS embeddings (
+    track_id TEXT PRIMARY KEY REFERENCES tracks(track_id) ON DELETE CASCADE,
+    embedding_json TEXT NOT NULL,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
 -- 8 hot-cue pads per track. source='user' rows are never overwritten by AI generation.
 CREATE TABLE IF NOT EXISTS hot_cues (
     track_id TEXT NOT NULL REFERENCES tracks(track_id) ON DELETE CASCADE,

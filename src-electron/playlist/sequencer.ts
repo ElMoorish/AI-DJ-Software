@@ -321,7 +321,17 @@ export class PlaylistSequencer {
     });
 
     const minutes = Math.max(1, energyCurve.length);
+    const toInput = (c: SetCandidate): MixTrackInput => {
+      const r = byId.get(c.id);
+      return {
+        title: r.title, artist: r.artist, file_path: r.file_path, duration_ms: c.durationMs, bpm: c.bpm,
+        first_downbeat_ms: parse<number[]>(r.downbeats_json, []).find(d => d >= 0),
+        mix_in_ms: c.mixInMs, mix_out_ms: c.mixOutMs, beat_in_ms: r.cue_beat ?? undefined, transition_ms: 0,
+      };
+    };
     const set = buildSet(candidates, {
+      // The renderer's own plan measures the length (drop-aligned starts skip part of each intro).
+      lengthOf: ts => planMix(ts.map(toInput)).totalMs,
       durationMs: params.duration_minutes * 60_000,
       bpmMin: params.bpm_start && params.bpm_end ? Math.min(params.bpm_start, params.bpm_end) : undefined,
       bpmMax: params.bpm_start && params.bpm_end ? Math.max(params.bpm_start, params.bpm_end) : undefined,
@@ -330,15 +340,7 @@ export class PlaylistSequencer {
     });
 
     // The renderer's own plan gives the real length.
-    const inputs: MixTrackInput[] = set.tracks.map(c => {
-      const r = byId.get(c.id);
-      return {
-        title: r.title, artist: r.artist, file_path: r.file_path, duration_ms: c.durationMs, bpm: c.bpm,
-        first_downbeat_ms: parse<number[]>(r.downbeats_json, []).find(d => d >= 0),
-        mix_in_ms: c.mixInMs, mix_out_ms: c.mixOutMs, beat_in_ms: r.cue_beat ?? undefined, transition_ms: 0,
-      };
-    });
-    const plan = planMix(inputs);
+    const plan = planMix(set.tracks.map(toInput));
     const playlistTracks: PlaylistTrack[] = set.tracks.map((c, i) => {
       const r = byId.get(c.id);
       return {
