@@ -6,6 +6,8 @@ import { scoreTrack } from './constraint';
 import { planTransition } from './transition';
 import { isCompatible } from './camelot';
 import * as crypto from 'crypto';
+import { buildSet, SetCandidate, GridQuality } from './setBuilder';
+import { planMix, MixTrackInput } from '../audio/mixPlan';
 const uuidv4 = () => crypto.randomUUID();
 
 interface AnalyzedTrack extends Track {
@@ -75,6 +77,9 @@ export class PlaylistSequencer {
         expandedGenres.push(...GENRE_ALIASES[lower]);
       }
     }
+
+    // Full mixes: beat-matched set building from the beat analysis (tempo, grid quality, cues).
+    if (params.preview_mode !== true) return this.generateRenderedSet(params, requestedGenres, expandedGenres, energyCurve);
 
     const genreClause = expandedGenres.length > 0
       ? `AND (${expandedGenres.map(() => '(c.genre_primary LIKE ? OR c.genre_secondary LIKE ?)').join(' OR ')})`
@@ -268,6 +273,103 @@ export class PlaylistSequencer {
       track_count: playlistTracks.length, energy_arc: params.mood_arc,
       tracks: playlistTracks, created_at: now, updated_at: now,
     };
+  }
+
+  /**
+   * A mix built for the beat-matched renderer: tracks from one tempo window with reliable
+   * grids, enough of them for the requested length, ordered for keys and the energy arc.
+   * Tempo, grid and cues come from the beat analysis — the same data the renderer uses.
+   */
+  private async generateRenderedSet(params: PlaylistParams, requested: string[], expanded: string[], energyCurve: number[]): Promise<Playlist> {
+    const rows = await this.db.all<any>(`
+      SELECT t.*, s.bpm AS grid_bpm, s.duration_ms AS grid_duration_ms, s.downbeats_json, s.backend_json,
+             f.key_camelot, f.energy, c.genre_primary, c.mood_primary, e.embedding_json,
+             (SELECT position_ms FROM hot_cues h WHERE h.track_id = t.track_id AND h.slot = 0) AS cue_intro,
+             (SELECT position_ms FROM hot_cues h WHERE h.track_id = t.track_id AND h.slot = 1) AS cue_beat,
+             (SELECT position_ms FROM hot_cues h WHERE h.track_id = t.track_id AND h.slot = 7) AS cue_outro
+      FROM tracks t
+      JOIN track_structure s ON s.track_id = t.track_id
+      LEFT JOIN audio_features f ON f.track_id = t.track_id
+      LEFT JOIN classifications c ON c.track_id = t.track_id
+      LEFT JOIN embeddings e ON e.track_id = t.track_id
+      WHERE s.bpm > 0`);
+
+    // Genre: exact matches when the library has them (folder genres are exact), else the aliases.
+    const norm = (g: string) => g.toLowerCase().replace(/&/g, 'and').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+    let pool = rows;
+    if (requested.length) {
+      const want = new Set(requested.map(norm));
+      const exact = rows.filter(r => r.genre_primary && want.has(norm(r.genre_primary)));
+      const like = expanded.map(norm);
+      pool = exact.length >= 3 ? exact : rows.filter(r => r.genre_primary && like.some(g => norm(r.genre_primary).includes(g)));
+      if (pool.length < 3) throw new Error(`Only ${pool.length} analysed tracks match the genre(s) ${requested.join(', ')}.`);
+    }
+
+    const parse = <T,>(j: string | null, d: T): T => { try { return j ? JSON.parse(j) : d; } catch { return d; } };
+    const byId = new Map<string, any>();
+    const candidates: SetCandidate[] = pool.map(r => {
+      byId.set(r.track_id, r);
+      const backend = parse<any>(r.backend_json, {});
+      const grid: GridQuality | null = backend?.grid
+        ? { lock: backend.grid.lock ?? null, regular: !!backend.grid.regular, sharpness: backend.grid.sharpness ?? null } : null;
+      const duration = r.grid_duration_ms || r.duration_ms;
+      return {
+        id: r.track_id, title: r.title, bpm: r.grid_bpm, key: r.key_camelot ?? null, energy: r.energy ?? null,
+        durationMs: duration, mixInMs: r.cue_intro ?? 0, mixOutMs: r.cue_outro ?? duration * 0.8,
+        grid, embedding: parse<number[] | null>(r.embedding_json, null),
+      };
+    });
+
+    const minutes = Math.max(1, energyCurve.length);
+    const set = buildSet(candidates, {
+      durationMs: params.duration_minutes * 60_000,
+      bpmMin: params.bpm_start && params.bpm_end ? Math.min(params.bpm_start, params.bpm_end) : undefined,
+      bpmMax: params.bpm_start && params.bpm_end ? Math.max(params.bpm_start, params.bpm_end) : undefined,
+      seedIds: params.seed_track_ids, excludeIds: params.exclude_track_ids,
+      energyTarget: params.mood_arc === 'custom' ? undefined : f => energyCurve[Math.min(minutes - 1, Math.round(f * (minutes - 1)))] ?? 0.7,
+    });
+
+    // The renderer's own plan gives the real length.
+    const inputs: MixTrackInput[] = set.tracks.map(c => {
+      const r = byId.get(c.id);
+      return {
+        title: r.title, artist: r.artist, file_path: r.file_path, duration_ms: c.durationMs, bpm: c.bpm,
+        first_downbeat_ms: parse<number[]>(r.downbeats_json, []).find(d => d >= 0),
+        mix_in_ms: c.mixInMs, mix_out_ms: c.mixOutMs, beat_in_ms: r.cue_beat ?? undefined, transition_ms: 0,
+      };
+    });
+    const plan = planMix(inputs);
+    const playlistTracks: PlaylistTrack[] = set.tracks.map((c, i) => {
+      const r = byId.get(c.id);
+      return {
+        position: i + 1,
+        track: { ...r, bpm: c.bpm, is_analyzed: r.is_analyzed === 1 } as Track,
+        cue_in_ms: plan.tracks[i].srcStartMs,
+        cue_out_ms: Math.round(plan.tracks[i].srcEndMs),
+        transition_type: 'equal_power' as CrossfadeType,
+        transition_duration_ms: Math.round(plan.tracks[i].transitionMs),
+        automation: [[], []],
+      };
+    });
+
+    const playlistId = uuidv4();
+    const now = new Date().toISOString();
+    const mixName = params.name || `AI Mix ${params.mood_arc} ${new Date().toLocaleDateString()}`;
+    const totalMs = Math.round(plan.totalMs);
+    await this.db.run(`INSERT INTO playlists (playlist_id, name, energy_arc, total_duration_ms, track_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [playlistId, mixName, params.mood_arc, totalMs, playlistTracks.length, now, now]);
+    for (const pt of playlistTracks) {
+      await this.db.run(`INSERT INTO playlist_tracks (playlist_id, track_id, position, cue_in_ms, cue_out_ms, transition_type, transition_duration_ms, automation_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [playlistId, pt.track.track_id, pt.position, pt.cue_in_ms, pt.cue_out_ms, pt.transition_type, pt.transition_duration_ms, JSON.stringify(pt.automation)]);
+    }
+    const notes = [`${playlistTracks.length} tracks at ${plan.masterBpm.toFixed(1)} BPM (window ${set.window[0].toFixed(1)}–${set.window[1].toFixed(1)})`, ...set.notes];
+    console.log(`[Sequencer] ${mixName}: ${notes.join('; ')}`);
+    await this.db.audit('PLAYLIST_GENERATE_SET', playlistId, 'SUCCESS', notes.join('; '));
+    return {
+      playlist_id: playlistId, name: mixName, total_duration_ms: totalMs,
+      track_count: playlistTracks.length, energy_arc: params.mood_arc,
+      tracks: playlistTracks, created_at: now, updated_at: now, notes,
+    } as Playlist;
   }
 
   async loadPlaylist(playlistId: string): Promise<Playlist | null> {

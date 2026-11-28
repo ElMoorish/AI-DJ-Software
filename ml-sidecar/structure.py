@@ -225,6 +225,8 @@ KICK_WINDOW_S = 20.0
 KICK_CLEAR_SHARPNESS = 1.8      # a 20 s fold this sharp has a clear kick
 KICK_MIN_AGREEMENT = 0.7        # share of clear windows that must agree on the phase
 KICK_TEMPO_GAIN_MIN = 1.05      # a refined tempo must fold this much sharper
+TRACKER_PHASE_MIN_AGREEMENT = 0.6   # share of tracker beats that must agree (syncopated fallback)
+FOLD_ABOVE_BPM = 185.0          # faster than this is treated as double time (DnB at 170-178 is kept)
 FOLD_BINS = 200
 
 
@@ -285,18 +287,41 @@ def _attack_ms(h: np.ndarray, near_ms: float, beat_ms: float) -> float:
     return near_ms
 
 
-def lock_kick_grid(y: np.ndarray, sr: int, beats_s: np.ndarray, duration_s: float) -> Optional[dict]:
+def _grid(t0: float, step: float, duration_s: float) -> np.ndarray:
+    k0 = int(np.ceil(-t0 / step - 1e-9))
+    k1 = int(np.floor((duration_s - t0) / step))
+    return t0 + step * np.arange(k0, k1 + 1)
+
+
+def _tracker_phase(b: np.ndarray, origin_ms: float, beat_ms: float) -> Optional[tuple[float, float]]:
+    """Phase (ms) most tracker beats agree with on a grid of `beat_ms`, and that agreement (0–1)."""
+    ph = (b * 1000.0 - origin_ms) % beat_ms
+    tol = beat_ms / 8
+    d = np.abs(ph[:, None] - ph[None, :]); d = np.minimum(d, beat_ms - d)
+    centre = int(np.argmax((d <= tol).sum(axis=1)))
+    inl = d[centre] <= tol
+    agreement = float(inl.mean())
+    a = 2 * np.pi * ph[inl] / beat_ms
+    return float(np.arctan2(np.sin(a).sum(), np.cos(a).sum()) / (2 * np.pi) * beat_ms), agreement
+
+
+def lock_kick_grid(y: np.ndarray, sr: int, beats_s: np.ndarray, duration_s: float, regular: bool = True) -> Optional[dict]:
     """Constant grid on the kick: refined tempo (±3 BPM) and the kick attack as beat phase.
 
-    Returns None when the track has no clear, steady kick (the tracker's grid is kept).
+    Syncopated kicks (drum & bass: beat 1 and the "and" of 2) split the phase vote
+    between two positions half a beat apart. The kick still fixes the tempo, so
+    then the phase comes from the tracker's beats (`mode` "tracker-phase"), when
+    the tempo needed correcting or the tracker's grid was irregular.
+    Returns None when there is no clear, steady kick (the tracker's grid is kept).
     """
     b = np.asarray(beats_s, float)
     if len(b) < 16:
         return None
-    period0 = float(np.median(np.diff(b)))
-    if period0 <= 0:
+    # The tempo that would be stored (fitted over all beats), not the median gap: with an
+    # irregular tracker the two differ, and the decision must be about what gets saved.
+    bpm0 = bpm_from_beats(b)
+    if bpm0 <= 0:
         return None
-    bpm0 = 60.0 / period0
     level, onset, frame_ms = kick_envelopes(y, sr)
     origin = float(b[0]) * 1000.0
 
@@ -324,34 +349,58 @@ def lock_kick_grid(y: np.ndarray, sr: int, beats_s: np.ndarray, duration_s: floa
         s = _sharpness(h)
         if s >= KICK_CLEAR_SHARPNESS:
             votes.append((_peak_ms(h, beat_ms), s, lo))
-    if len(votes) < 3:
-        return None
-
     def dist(a: float, c: float) -> float:
         d = abs(a - c) % beat_ms
         return min(d, beat_ms - d)
 
     tol = beat_ms / 8
-    centre = max(votes, key=lambda v: sum(u[1] for u in votes if dist(u[0], v[0]) <= tol))[0]
-    inliers = [v for v in votes if dist(v[0], centre) <= tol]
-    agreement = sum(v[1] for v in inliers) / sum(v[1] for v in votes)
+    inliers: list = []
+    agreement = 0.0
+    if len(votes) >= 3:
+        centre = max(votes, key=lambda v: sum(u[1] for u in votes if dist(u[0], v[0]) <= tol))[0]
+        inliers = [v for v in votes if dist(v[0], centre) <= tol]
+        agreement = sum(v[1] for v in inliers) / sum(v[1] for v in votes)
     if len(inliers) < 3 or agreement < KICK_MIN_AGREEMENT:
-        return None
+        # Steady kick tempo, but no single kick phase: keep the tracker's phase on the kick's tempo.
+        steady = best >= KICK_CLEAR_SHARPNESS and len(votes) >= 3
+        if not (steady and (bpm != bpm0 or not regular)):
+            return None
+        tp = _tracker_phase(b, origin, beat_ms)
+        if tp is None or tp[1] < TRACKER_PHASE_MIN_AGREEMENT:
+            return None
+        return {
+            "beats_s": _grid((origin + tp[0]) / 1000.0, beat_ms / 1000.0, duration_s),
+            "bpm_from": round(bpm0, 3), "bpm": round(bpm, 3), "shift_ms": round(tp[0], 1),
+            "agreement": round(tp[1], 2), "sharpness": round(best, 2), "mode": "tracker-phase",
+        }
     a = np.array([2 * np.pi * v[0] / beat_ms for v in inliers]); w = np.array([v[1] for v in inliers])
     peak = float(np.arctan2((w * np.sin(a)).sum(), (w * np.cos(a)).sum()) / (2 * np.pi) * beat_ms)
     # The attack, from the kick level folded over the agreeing windows only.
     hl = sum(fold(level, frame_ms, beat_ms, origin, v[2], v[2] + win) for v in inliers)
     attack = _attack_ms(hl, peak, beat_ms)
 
-    t0 = (origin + attack) / 1000.0
-    step = beat_ms / 1000.0
-    k0 = int(np.ceil(-t0 / step - 1e-9))
-    k1 = int(np.floor((duration_s - t0) / step))
     return {
-        "beats_s": t0 + step * np.arange(k0, k1 + 1),
+        "beats_s": _grid((origin + attack) / 1000.0, beat_ms / 1000.0, duration_s),
         "bpm_from": round(bpm0, 3), "bpm": round(bpm, 3),
-        "shift_ms": round(attack, 1), "agreement": round(agreement, 2), "sharpness": round(best, 2),
+        "shift_ms": round(attack, 1), "agreement": round(agreement, 2), "sharpness": round(best, 2), "mode": "kick",
     }
+
+
+def fold_double_time(beats_s: np.ndarray, downbeats_s, above_bpm: float = 0.0) -> tuple[np.ndarray, bool]:
+    """Above FOLD_ABOVE_BPM, trackers have usually counted the 8th notes (afrobeats at
+    104.7 read as 209.4): keep every other beat, on the side the downbeats fall on."""
+    b = np.asarray(beats_s, float)
+    limit = above_bpm or FOLD_ABOVE_BPM
+    if len(b) < 8:
+        return b, False
+    if bpm_from_beats(b) <= limit:          # the tempo that would be stored
+        return b, False
+    db = np.asarray(downbeats_s if downbeats_s is not None else [], float)
+    votes = np.zeros(2)
+    if len(db):
+        for i in np.argmin(np.abs(b[:, None] - db[None, :]), axis=0):
+            votes[i % 2] += 1
+    return b[int(np.argmax(votes))::2], True
 
 
 def regularize_downbeats(beats_s: np.ndarray, downbeats_s: np.ndarray, meter: int = 4, tol: float = 0.07) -> np.ndarray:
@@ -533,12 +582,15 @@ def track_beats(y: np.ndarray, sr: int, progress: Progress = _noop) -> dict:
     if regular:
         notes.append(f"constant-tempo grid (rms {rms * 1000:.1f} ms, {outliers} tracker outliers replaced)")
     raw_downbeats = 0 if downbeats is None else len(downbeats)
-    lock = None if os.environ.get("AIDJ_DISABLE_KICK_LOCK") == "1" else lock_kick_grid(y, sr, beats, len(y) / sr)
+    beats, folded = fold_double_time(beats, downbeats)
+    if folded:
+        notes.append(f"double time folded: -> {bpm_from_beats(beats):.1f} BPM")
+    lock = None if os.environ.get("AIDJ_DISABLE_KICK_LOCK") == "1" else lock_kick_grid(y, sr, beats, len(y) / sr, regular)
     if lock is not None:
         # The bar phase follows the tracker's downbeats onto the new grid (the shift can reach half a beat).
         beats = lock["beats_s"]
         downbeats = regularize_downbeats(beats, downbeats if downbeats is not None else [], tol=30.0 / lock["bpm"])
-        notes.append(f"kick grid lock: {lock['bpm_from']} -> {lock['bpm']} BPM, phase {lock['shift_ms']:+.1f} ms "
+        notes.append(f"kick grid lock ({lock['mode']}): {lock['bpm_from']} -> {lock['bpm']} BPM, phase {lock['shift_ms']:+.1f} ms "
                      f"(agreement {lock['agreement']}, sharpness {lock['sharpness']})")
     else:
         downbeats = regularize_downbeats(beats, downbeats if downbeats is not None else [])
@@ -549,6 +601,15 @@ def track_beats(y: np.ndarray, sr: int, progress: Progress = _noop) -> dict:
         "bpm": bpm_from_beats(beats),
         "backend": backend,
         "device": device,
+        # Grid quality for set building: locked to the kick (or kick tempo + tracker phase),
+        # only regularised, or the tracker's own beats.
+        "grid": {
+            "lock": lock["mode"] if lock else None,
+            "regular": bool(regular or lock is not None),
+            "agreement": lock["agreement"] if lock else None,
+            "sharpness": lock["sharpness"] if lock else None,
+            "folded": bool(folded),
+        },
         "notes": notes + [f"downbeats regularised to a 4/4 grid ({raw_downbeats} raw -> {len(downbeats)})"],
     }
 
@@ -776,7 +837,7 @@ def analyze_file(file_path: str, progress: Progress = _noop) -> dict:
         "downbeats_ms": beats["downbeats_ms"],
         "sections": structure["sections"],
         "bar_count": structure["bar_count"],
-        "backend": {"beats": beats["backend"], "beats_device": beats["device"], "structure": structure["backend"]},
+        "backend": {"beats": beats["backend"], "beats_device": beats["device"], "structure": structure["backend"], "grid": beats["grid"]},
         "notes": beats["notes"],
         "elapsed_s": round(time.time() - t0, 2),
     }

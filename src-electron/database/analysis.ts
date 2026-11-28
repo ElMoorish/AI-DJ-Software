@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { resolveGenre } from './folderGenre';
 import { DatabaseManager } from './index';
 import { VectorStore } from './vectors';
 import { Track } from '../../src/types';
@@ -77,7 +78,7 @@ export class AnalysisManager {
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `, [
         trackId,
-        genre.genre_primary ?? 'Unknown',
+        resolveGenre(genre.genre_primary, track.file_path),
         genre.genre_secondary ?? null,
         mood.mood_primary ?? 'Unknown',
         mood.mood_secondary ?? null,
@@ -93,7 +94,7 @@ export class AnalysisManager {
         await this.vectorStore.upsert(trackId, embedding, {
           bpm: features.bpm,
           key: features.key_camelot,
-          genre: genre.genre_primary,
+          genre: resolveGenre(genre.genre_primary, track.file_path),
           energy: features.energy
         });
       }

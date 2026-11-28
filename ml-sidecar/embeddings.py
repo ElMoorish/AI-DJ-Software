@@ -102,7 +102,8 @@ def _spectral_embed(file_path: str) -> list:
         chroma_feat = np.concatenate([np.mean(chroma, axis=1), np.std(chroma, axis=1)])
 
         # 128 mel bands mean = 128
-        mel = librosa.feature.melspectrogram(y=y, sr=sr, n_mels=128)
+        # log-mel (raw power let a few bass bins swamp every other feature)
+        mel = librosa.power_to_db(librosa.feature.melspectrogram(y=y, sr=sr, n_mels=128), ref=1.0)
         mel_feat = np.mean(mel, axis=1)
 
         # Spectral features = 7
@@ -113,11 +114,17 @@ def _spectral_embed(file_path: str) -> list:
             float(np.mean(librosa.feature.spectral_flatness(y=y))),
             float(np.mean(librosa.feature.zero_crossing_rate(y))),
             float(np.mean(librosa.feature.rms(y=y))),
-            float(librosa.beat.beat_track(y=y, sr=sr)[0]),
         ])
 
-        # Concatenate: 40 + 24 + 128 + 7 = 199 → pad to 512
-        combined = np.concatenate([mfcc_feat, chroma_feat, mel_feat, spec_feats])
+        # Concatenate: 40 + 24 + 128 + 6 = 198 → pad to 512. Each block z-scored and
+        # L2-normalised so none dominates the cosine. (The tempo entry was dropped:
+        # librosa >= 0.10 returns it as an array, float() raised, and every track's
+        # embedding came back as zeros.)
+        def _block(v):
+            v = np.asarray(v, dtype=float)
+            v = (v - v.mean()) / (v.std() + 1e-9)
+            return v / (np.linalg.norm(v) + 1e-9)
+        combined = np.concatenate([_block(mfcc_feat), _block(chroma_feat), _block(mel_feat), _block(np.log1p(np.abs(spec_feats)))])
         if len(combined) < EMBEDDING_DIM:
             combined = np.pad(combined, (0, EMBEDDING_DIM - len(combined)))
 

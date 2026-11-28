@@ -68,10 +68,10 @@ def extract_features(file_path: str, y=None, sr=None, true_duration_ms=None) -> 
 
         key_camelot = CAMELOT_MAP.get(key_name, "?")
 
-        # Energy (RMS)
+        # Energy (0-1, comparable across tracks). It used to be min(1, mean RMS x 20), which
+        # every mastered track saturates (RMS > 0.05), so the whole library read 1.0.
         rms = librosa.feature.rms(y=y)
-        energy = float(np.mean(rms))
-        energy_normalized = min(1.0, energy * 20)  # scale to 0-1
+        energy_normalized = perceived_energy(y, sr, rms)
 
         # Danceability proxy: beat strength consistency
         onset_env = librosa.onset.onset_strength(y=y, sr=sr)
@@ -232,6 +232,29 @@ def extract_features(file_path: str, y=None, sr=None, true_duration_ms=None) -> 
     except Exception as e:
         print(f"[ML] Feature extraction error for {file_path}: {e}")
         return _fallback_features()
+
+
+def _unit(x: float, lo: float, hi: float) -> float:
+    return float(min(1.0, max(0.0, (x - lo) / (hi - lo))))
+
+
+def perceived_energy(y, sr: int, rms=None) -> float:
+    """How hard a track pushes, 0-1, on one scale for the whole library:
+    loudness of its body (RMS dBFS of the loudest 60 % of frames, -26..-8 dB),
+    rhythmic density (onsets per second, 1..7) and brightness (spectral
+    centroid, 900..3500 Hz), weighted 0.45 / 0.35 / 0.20."""
+    import numpy as np
+    import librosa
+    if rms is None:
+        rms = librosa.feature.rms(y=y)
+    r = np.sort(np.asarray(rms).ravel())
+    body = r[int(len(r) * 0.4):] if len(r) > 10 else r
+    loud_db = float(20 * np.log10(np.sqrt(np.mean(body ** 2)) + 1e-9))
+    onsets = librosa.onset.onset_detect(y=y, sr=sr, units="time")
+    density = len(onsets) / max(1.0, len(y) / sr)
+    centroid = float(np.mean(librosa.feature.spectral_centroid(y=y, sr=sr)))
+    e = 0.45 * _unit(loud_db, -26.0, -8.0) + 0.35 * _unit(density, 1.0, 7.0) + 0.20 * _unit(centroid, 900.0, 3500.0)
+    return round(float(e), 4)
 
 
 def _fallback_features() -> dict:

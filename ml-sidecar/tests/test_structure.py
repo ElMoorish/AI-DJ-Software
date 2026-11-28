@@ -310,3 +310,52 @@ def test_kick_lock_declines_without_a_kick():
     rng = np.random.default_rng(0)
     y = 0.1 * rng.standard_normal(int(60 * sr))
     assert structure.lock_kick_grid(y, sr, np.arange(0.0, 59.0, 0.5), 60.0) is None
+
+
+def test_double_time_is_folded_on_the_downbeat_side():
+    beats = np.arange(0.0, 60.0, 60.0 / 209.4)                 # 8th notes of a 104.7 BPM track
+    downbeats = beats[1::8]                                    # downbeats on the odd 8ths
+    folded, did = structure.fold_double_time(beats, downbeats)
+    assert did
+    assert abs(60.0 / np.median(np.diff(folded)) - 104.7) < 0.05
+    assert np.isclose(folded[0], beats[1])
+    dnb = np.arange(0.0, 60.0, 60.0 / 174.0)
+    assert structure.fold_double_time(dnb, dnb[::4])[1] is False   # DnB stays at 174
+
+
+def test_syncopated_kick_keeps_tracker_phase_on_kick_tempo():
+    """Drum & bass two-step: kicks on beat 1 and the 'and' of 2. The phase vote splits,
+    so the tracker's phase is kept, on the tempo the kick confirms."""
+    sr = 22050
+    bpm, seconds = 150.0, 90.0
+    beat = 60.0 / bpm
+    y = np.zeros(int(seconds * sr))
+    k = np.arange(int(0.2 * sr))
+    kick = np.sin(2 * np.pi * 55 * k / sr) * np.minimum(1.0, k / (0.002 * sr)) * np.exp(-k / (0.05 * sr))
+    bar = 0.0
+    while bar < seconds - 4 * beat:
+        for at in (bar, bar + 1.5 * beat):
+            i = int(round(at * sr)); y[i:i + len(kick)] += kick
+        bar += 4 * beat
+    rng = np.random.default_rng(1)
+    tracked = np.arange(0.0, seconds - 1, beat) + rng.normal(0, 0.004, int(np.ceil((seconds - 1) / beat)))
+    lock = structure.lock_kick_grid(y, sr, tracked, seconds, regular=False)
+    assert lock is not None and lock["mode"] == "tracker-phase"
+    assert abs(lock["bpm"] - bpm) < 0.01
+    err = (lock["beats_s"] + beat / 2) % beat - beat / 2        # tracker beats were on k·beat
+    assert np.max(np.abs(err)) < 0.006
+    # A regular tracker grid at the right tempo is left alone.
+    assert structure.lock_kick_grid(y, sr, np.arange(0.0, seconds - 1, beat), seconds, regular=True) is None
+
+
+def test_track_beats_reports_grid_quality():
+    sr = 22050
+    y = _kick_track(124.0, 0.05, seconds=60.0)
+    os.environ["AIDJ_DISABLE_BEAT_THIS"] = "1"
+    try:
+        r = structure.track_beats(y, sr)
+    finally:
+        os.environ.pop("AIDJ_DISABLE_BEAT_THIS", None)
+    g = r["grid"]
+    assert g["lock"] == "kick" and g["regular"] is True and g["folded"] is False
+    assert abs(r["bpm"] - 124.0) < 0.05

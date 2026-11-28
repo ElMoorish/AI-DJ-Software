@@ -93,6 +93,8 @@ export interface Playlist {
   tracks: PlaylistTrack[];
   created_at: string;
   updated_at: string;
+  /** What the set builder decided or could not do (returned by playlist:generate only). */
+  notes?: string[];
 }
 
 export interface DeckState {

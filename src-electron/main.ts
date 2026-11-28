@@ -16,6 +16,7 @@ import { exportM3U, exportRekordboxXml, exportSeratoXml, exportCsv, ExportCue, b
 import { BatchItem, BatchKind, BatchRunner } from './database/batch';
 import { LibraryQuery } from './database/libraryQuery';
 import { renderMix, RenderFormat, RenderQuality, RenderTrack } from './audio/render';
+import { backfillFolderGenres } from './database/folderGenre';
 import { writeTags } from './database/tagger';
 import { SmartFolderRepository, SmartFolderRule } from './database/smartfolders';
 import { enrichTrack } from './database/musicbrainz';
@@ -44,6 +45,19 @@ let devices: DeviceManager;
 let mlApiKey: string;
 let sidecarProcess: ChildProcess | null = null;
 let mainWindow: BrowserWindow | null = null;
+
+/**
+ * Save dialog. For automated end-to-end tests only: when the app is started with
+ * AIDJ_AUTOMATION_EXPORT_DIR set, exports go straight to that folder (no dialog).
+ */
+async function saveDialog(win: BrowserWindow, opts: Electron.SaveDialogOptions): Promise<{ canceled: boolean; filePath?: string }> {
+  const dir = process.env.AIDJ_AUTOMATION_EXPORT_DIR;
+  if (dir && path.isAbsolute(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+    return { canceled: false, filePath: path.join(dir, path.basename(opts.defaultPath ?? 'export')) };
+  }
+  return dialog.showSaveDialog(win, opts);
+}
 
 async function initBackend() {
   console.log('[AI DJ] Initializing backend...');
@@ -96,6 +110,11 @@ async function initBackend() {
   devices = new DeviceManager();
   hotCues = new HotCueRepository(db);
   structureAnalyzer = new StructureAnalyzer(db, hotCues, mlApiKey);
+  // The genre classifier's models are not shipped: take the genre from the folder layout.
+  try {
+    const n = await backfillFolderGenres(db as any);
+    if (n) console.log(`[AI DJ] Genre from folder names for ${n} tracks.`);
+  } catch (e) { console.warn('[AI DJ] Folder genre backfill failed:', e); }
   console.log('[AI DJ] All systems initialized.');
 
   // Actively poll the ML sidecar until models are fully loaded into VRAM
@@ -291,7 +310,7 @@ function registerIpcHandlers(win: BrowserWindow) {
       csv: 'csv',
     };
 
-    const { canceled, filePath } = await dialog.showSaveDialog(win, {
+    const { canceled, filePath } = await saveDialog(win, {
       title: 'Export Playlist',
       defaultPath: `${playlist.name.replace(/[^\w\s-]/g, '_')}.${EXT[format]}`,
       filters: [
@@ -444,7 +463,7 @@ function registerIpcHandlers(win: BrowserWindow) {
     if (!playlist) throw new Error('Playlist not found');
 
     const EXT: Record<RenderFormat, string> = { wav: 'wav', mp3: 'mp3', flac: 'flac' };
-    const { canceled, filePath } = await dialog.showSaveDialog(win, {
+    const { canceled, filePath } = await saveDialog(win, {
       title: 'Export Mix',
       defaultPath: `${playlist.name.replace(/[^\w\s-]/g, '_')}.${EXT[format]}`,
       filters: [{ name: format.toUpperCase(), extensions: [EXT[format]] }],

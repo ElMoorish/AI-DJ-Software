@@ -95,6 +95,12 @@ const GenerateModal: React.FC<GenerateModalProps> = ({ onGenerate, onClose, isGe
   const [moodArc, setMoodArc] = useState<EnergyArc>('wave');
   const [previewMode, setPreviewMode] = useState(false);
   const [maxSeg, setMaxSeg] = useState(29);
+  // The library's genres (folder names until the classifier models ship), with track counts.
+  const [genreOptions, setGenreOptions] = useState<{ value: string; count: number }[]>([]);
+  useEffect(() => {
+    el.invoke('library:facets', {}).then((f: any) => setGenreOptions((f?.genres ?? []).filter((g: any) => g.value && g.value !== 'Unknown')))
+      .catch(() => setGenreOptions([]));
+  }, []);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -153,15 +159,33 @@ const GenerateModal: React.FC<GenerateModalProps> = ({ onGenerate, onClose, isGe
 
           {/* Genres */}
           <div>
-            <label style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.1em', color: 'var(--text-muted)', display: 'block', marginBottom: 6 }}>Genres <span style={{ fontWeight: 400, textTransform: 'none', color: 'var(--text-muted)' }}>— comma separated, optional</span></label>
-            <input
-              type="text"
-              value={genres}
-              onChange={e => setGenres(e.target.value)}
-              placeholder="e.g. Techno, House, Ambient"
-              className="search-input"
-              style={{ width: '100%', padding: '9px 12px' }}
-            />
+            <label style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.1em', color: 'var(--text-muted)', display: 'block', marginBottom: 6 }}>Genre</label>
+            {genreOptions.length > 0 ? (
+              <select
+                id="generate-genre"
+                value={genres}
+                onChange={e => setGenres(e.target.value)}
+                className="search-input"
+                style={{ width: '100%', padding: '9px 12px' }}
+              >
+                <option value="">Any genre (the tempo most tracks share)</option>
+                {genreOptions.map(g => (
+                  <option key={g.value} value={g.value}>{g.value.replace(/_/g, ' ')} ({g.count})</option>
+                ))}
+              </select>
+            ) : (
+              <input
+                type="text"
+                value={genres}
+                onChange={e => setGenres(e.target.value)}
+                placeholder="e.g. techno"
+                className="search-input"
+                style={{ width: '100%', padding: '9px 12px' }}
+              />
+            )}
+            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
+              Tracks from one tempo window with beat-locked grids, ordered for compatible keys and the energy arc.
+            </div>
           </div>
 
           {/* Preview Mode */}
@@ -274,6 +298,7 @@ const PlaylistView: React.FC = () => {
   const [showModal, setShowModal] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notes, setNotes] = useState<string[] | null>(null);
   const [exporting, setExporting] = useState(false);
   const [selectedTrackIdx, setSelectedTrackIdx] = useState<number | null>(null);
 
@@ -289,6 +314,7 @@ const PlaylistView: React.FC = () => {
       const playlist: Playlist = await el.invoke('playlist:generate', { ...params, seed_track_ids: [], exclude_track_ids: [] });
       setPlaylists([playlist, ...playlists]);
       setActivePlaylist(playlist);
+      setNotes(playlist.notes?.length ? playlist.notes : null);
       setShowModal(false);
     } catch (e: any) {
       setError(e.message ?? 'Generation failed. Make sure your library has analyzed tracks.');
@@ -383,6 +409,12 @@ const PlaylistView: React.FC = () => {
 
         {/* ── Main content ── */}
         <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0, overflow: 'hidden' }}>
+          {notes && (
+            <div id="generate-notes" style={{ margin: '12px 16px 0', padding: '10px 14px', background: 'rgba(34,211,238,0.08)', border: '1px solid rgba(34,211,238,0.25)', borderRadius: 8, fontSize: 12, color: 'var(--text-primary)', display: 'flex', gap: 8 }}>
+              <div style={{ flex: 1 }}>{notes.map((n, i) => <div key={i}>{n}</div>)}</div>
+              <button onClick={() => setNotes(null)} style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', fontSize: 14, alignSelf: 'flex-start' }}>×</button>
+            </div>
+          )}
           {error && (
             <div style={{ margin: '12px 16px 0', padding: '10px 14px', background: 'rgba(255, 79, 106, 0.1)', border: '1px solid rgba(255, 79, 106, 0.25)', borderRadius: 8, fontSize: 12, color: 'var(--danger)', display: 'flex', alignItems: 'center', gap: 8 }}>
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10" /><path d="M12 8v4m0 4h.01" /></svg>

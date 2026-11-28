@@ -1,0 +1,86 @@
+import { describe, it, expect } from 'vitest';
+import { buildSet, chooseTempo, gridTier, keyScore, orderSet, orderScore, SetCandidate } from '../../src-electron/playlist/setBuilder';
+
+const locked = { lock: 'kick' as const, regular: true, sharpness: 2.6 };
+let n = 0;
+const cand = (o: Partial<SetCandidate>): SetCandidate => ({
+  id: `t${n++}`, title: 'T', bpm: 125, key: '8A', energy: 0.5, durationMs: 240_000,
+  mixInMs: 10_000, mixOutMs: 200_000, grid: locked, ...o,
+});
+
+describe('set builder', () => {
+  it('keys: same > neighbour/relative > energy boost > clash', () => {
+    expect(keyScore('8A', '8A')).toBe(1);
+    expect(keyScore('8A', '9A')).toBeCloseTo(0.85);
+    expect(keyScore('8A', '8B')).toBeCloseTo(0.85);
+    expect(keyScore('12A', '1A')).toBeCloseTo(0.85);
+    expect(keyScore('8A', '10A')).toBeCloseTo(0.35);
+    expect(keyScore('8A', '3B')).toBe(0);
+    expect(keyScore(null, '3B')).toBe(0.5);
+  });
+
+  it('grid tiers: kick-locked > regular / unrated > tracker beats', () => {
+    expect(gridTier(locked)).toBe(2);
+    expect(gridTier({ lock: 'tracker-phase', regular: true, sharpness: 2 })).toBe(2);
+    expect(gridTier({ lock: null, regular: true, sharpness: null })).toBe(1);
+    expect(gridTier(null)).toBe(1);
+    expect(gridTier({ lock: null, regular: false, sharpness: null })).toBe(0);
+  });
+
+  it('picks the tempo most tracks share (half/double time counts), centred on its median', () => {
+    const pool = [100, 102, 104, 103, 52, 130, 131, 75].map(bpm => cand({ bpm }));
+    const t = chooseTempo(pool, { durationMs: 1 });
+    expect(t.tempo).toBeGreaterThanOrEqual(102);
+    expect(t.tempo).toBeLessThanOrEqual(104);
+    // an explicit BPM range wider than ±5 % is narrowed around its centre
+    const r = chooseTempo(pool, { durationMs: 1, bpmMin: 110, bpmMax: 140 });
+    expect(r.window[1] / r.window[0]).toBeLessThanOrEqual(1.05 * 1.05 + 1e-9);
+    expect(r.note).toMatch(/narrowed/);
+  });
+
+  it('only tempo-compatible, long enough, non-excluded tracks; fills the duration; locked grids first', () => {
+    const good = Array.from({ length: 12 }, (_, i) => cand({ bpm: 126 + (i % 3) - 1, key: `${(i % 12) + 1}A` }));
+    const unlocked = Array.from({ length: 5 }, () => cand({ bpm: 126, grid: { lock: null, regular: false, sharpness: null } }));
+    const far = cand({ bpm: 90 });
+    const short = cand({ bpm: 126, durationMs: 60_000 });
+    const r = buildSet([...good, ...unlocked, far, short], { durationMs: 30 * 60_000, excludeIds: [good[0].id] });
+    const ids = new Set(r.tracks.map(t => t.id));
+    expect(ids.has(far.id)).toBe(false);
+    expect(ids.has(short.id)).toBe(false);
+    expect(ids.has(good[0].id)).toBe(false);
+    expect(r.tracks.every(t => t.grid?.lock)).toBe(true);           // 11 locked tracks are enough for 30 min
+    expect(r.tracks.reduce((s, t) => s + (t.mixOutMs - t.mixInMs), 0)).toBeGreaterThanOrEqual(30 * 60_000);
+  });
+
+  it('orders for compatible keys (exact search beats a bad input order)', () => {
+    const keys = ['10B', '8A', '11A', '9B', '10A', '9A'];        // a fully compatible chain exists: 8A 9A 9B 10B 10A 11A
+    const ts = keys.map(key => cand({ key }));
+    const o = orderSet(ts, 125, { durationMs: 1 });
+    expect(orderScore(o, 125, null)).toBeGreaterThan(orderScore(ts, 125, null));
+    for (let i = 0; i + 1 < o.length; i++) expect(keyScore(o[i].key, o[i + 1].key)).toBeGreaterThan(0);
+  });
+
+  it('follows a rising energy arc, and keeps the seed first', () => {
+    const ts = [0.9, 0.3, 0.7, 0.5, 0.4, 0.8, 0.6].map(energy => cand({ energy, key: '8A' }));
+    const o = orderSet(ts, 125, { durationMs: 1, energyTarget: f => f });
+    const es = o.map(t => t.energy!);
+    expect(es).toEqual([...es].sort((a, b) => a - b));
+    const seeded = orderSet(ts, 125, { durationMs: 1, energyTarget: f => f, seedIds: [ts[0].id] });
+    expect(seeded[0].id).toBe(ts[0].id);
+  });
+
+  it('large sets use local search and still improve on the input order', () => {
+    const keys = Array.from({ length: 16 }, (_, i) => `${((i * 5) % 12) + 1}${i % 2 ? 'A' : 'B'}`);
+    const ts = keys.map((key, i) => cand({ key, energy: (i % 7) / 7 }));
+    const o = orderSet(ts, 125, { durationMs: 1, energyTarget: f => f });
+    expect(o).toHaveLength(16);
+    expect(new Set(o.map(t => t.id)).size).toBe(16);
+    expect(orderScore(o, 125, null)).toBeGreaterThan(orderScore(ts, 125, null));
+  });
+
+  it('explains what it could not do', () => {
+    expect(() => buildSet([cand({}), cand({ bpm: 0 })], { durationMs: 60_000 })).toThrow(/Only 1 tracks/);
+    const few = buildSet([cand({}), cand({}), cand({})], { durationMs: 60 * 60_000 });
+    expect(few.notes.join(' ')).toMatch(/Only 3 tracks fit/);
+  });
+});
