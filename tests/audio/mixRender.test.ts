@@ -60,6 +60,12 @@ describe('mix plan', () => {
         expect(short.srcStartMs).toBeCloseTo(500, 6);
     });
 
+    it('a grid that begins before 0:00 still starts the track on a bar line', () => {
+        const bar = 240_000 / 125;
+        const b = planMix([track({}), track({ first_downbeat_ms: -150, mix_in_ms: 40 })]).tracks[1];
+        expect(b.srcStartMs).toBeCloseTo(-150 + bar, 6);
+    });
+
     it('mix-out on the grid; never too early to play the track on its own', () => {
         const plan = planMix([track({ mix_out_ms: 241_000 }), track({ mix_out_ms: 20_000 }), track({})]);
         const bar = 240_000 / 125;

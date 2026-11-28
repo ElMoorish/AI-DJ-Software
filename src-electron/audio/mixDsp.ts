@@ -123,10 +123,17 @@ export function foldBeat(env: Float32Array, frameMs: number, beatMs: number, fro
     return { sharpness: mean > 0 ? y1 / mean : 0, phaseMs: ph * beatMs };
 }
 
-export interface KickGrid { bpm: number; phaseMs: number; sharpness: number; gridSharpness: number }
+export interface KickGrid {
+    bpm: number; phaseMs: number; sharpness: number; gridSharpness: number;
+    /** How well the clear-kick sections agree on the phase (0–1; 0 when there are too few). */
+    agreement: number;
+}
+
+/** Tempo search range around the analysed tempo, in BPM. */
+export const TEMPO_SEARCH_BPM = 3;
 
 /**
- * Refine an analysed beat grid against the kick: the tempo (±0.6 BPM, 0.005 steps)
+ * Refine an analysed beat grid against the kick: the tempo (±3 BPM, 0.005 steps)
  * whose fold is sharpest, and where the kick sits relative to the grid
  * (`env` must start on a grid beat). Small tempo errors drift tens of ms over a
  * 30 s overlap; the phase lets two tracks' kicks land together.
@@ -135,7 +142,7 @@ export function refineKickGrid(env: Float32Array, frameMs: number, bpm: number):
     const grid = foldBeat(env, frameMs, 60_000 / bpm);
     let best = { bpm, sharpness: grid.sharpness };
     // Coarse-to-fine: 0.05 steps, then 0.005 around the best.
-    for (let b = bpm - 0.6; b <= bpm + 0.6 + 1e-9; b += 0.05) {
+    for (let b = bpm - TEMPO_SEARCH_BPM; b <= bpm + TEMPO_SEARCH_BPM + 1e-9; b += 0.05) {
         const s = foldBeat(env, frameMs, 60_000 / b).sharpness;
         if (s > best.sharpness) best = { bpm: b, sharpness: s };
     }
@@ -146,21 +153,42 @@ export function refineKickGrid(env: Float32Array, frameMs: number, bpm: number):
     }
     const beatMs = 60_000 / best.bpm;
     const fin = foldBeat(env, frameMs, beatMs);
-    // Phase from the sections where the kick is clear (intros/breaks with offbeat bass would pull it):
-    // circular mean over 20 s windows with a sharp fold, when there are enough of them.
+    const ph = clearKickPhase(env, frameMs, beatMs);
+    if (ph) return { bpm: best.bpm, phaseMs: ph.phaseMs, sharpness: ph.sharpness, gridSharpness: grid.sharpness, agreement: ph.agreement };
+    return { bpm: best.bpm, phaseMs: fin.phaseMs, sharpness: fin.sharpness, gridSharpness: grid.sharpness, agreement: 0 };
+}
+
+/**
+ * Kick phase from the sections where the kick is clear (intros/breaks with offbeat bass
+ * would pull it): circular mean over 20 s windows with a sharp fold. Null with < 3 such windows.
+ */
+export function clearKickPhase(env: Float32Array, frameMs: number, beatMs: number): { phaseMs: number; sharpness: number; agreement: number } | null {
+    // 20 s windows (half overlapping) whose fold is sharp: each votes for a phase.
     const win = Math.round(20_000 / frameMs);
-    let sx = 0, sy = 0, sw = 0, nClear = 0;
+    const votes: { ph: number; w: number }[] = [];
     for (let from = 0; from + win <= env.length; from += Math.round(win / 2)) {
         const f = foldBeat(env, frameMs, beatMs, from, from + win);
-        if (f.sharpness < CLEAR_KICK_SHARPNESS) continue;
-        const a = (2 * Math.PI * f.phaseMs) / beatMs, w = f.sharpness;
-        sx += w * Math.cos(a); sy += w * Math.sin(a); sw += w; nClear++;
+        if (f.sharpness >= CLEAR_KICK_SHARPNESS) votes.push({ ph: f.phaseMs, w: f.sharpness });
     }
-    if (nClear >= 3) {
-        const phaseMs = (Math.atan2(sy, sx) / (2 * Math.PI)) * beatMs;
-        return { bpm: best.bpm, phaseMs, sharpness: sw / nClear, gridSharpness: grid.sharpness };
+    if (votes.length < 3) return null;
+    // The phase most sections agree on (within ±1/8 beat), then the circular mean of those inliers;
+    // `agreement` is the inliers' share of the vote, so a few odd sections don't block the lock.
+    const tol = beatMs / 8;
+    const dist = (a: number, b: number) => { const d = Math.abs(a - b) % beatMs; return Math.min(d, beatMs - d); };
+    let best = votes[0], bestW = -1;
+    for (const v of votes) {
+        const w = votes.reduce((s, u) => s + (dist(u.ph, v.ph) <= tol ? u.w : 0), 0);
+        if (w > bestW) { bestW = w; best = v; }
     }
-    return { bpm: best.bpm, phaseMs: fin.phaseMs, sharpness: fin.sharpness, gridSharpness: grid.sharpness };
+    const inliers = votes.filter(u => dist(u.ph, best.ph) <= tol);
+    let sx = 0, sy = 0, sw = 0;
+    for (const u of inliers) { const a = (2 * Math.PI * u.ph) / beatMs; sx += u.w * Math.cos(a); sy += u.w * Math.sin(a); sw += u.w; }
+    const total = votes.reduce((s, u) => s + u.w, 0);
+    return {
+        phaseMs: (Math.atan2(sy, sx) / (2 * Math.PI)) * beatMs,
+        sharpness: sw / inliers.length,
+        agreement: inliers.length >= 3 ? sw / total : 0,
+    };
 }
 
 /** A 20 s fold at least this sharp has a clear four-on-the-floor kick. */

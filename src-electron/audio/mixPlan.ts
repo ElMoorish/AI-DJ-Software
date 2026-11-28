@@ -128,7 +128,10 @@ export function planMix(inputs: MixTrackInput[]): MixPlan {
         const next = pre[i + 1];
         const snap = (ms: number) => (tempoMatched || barSrc > 0 ? snapToBar(ms, fd, barSrc) : ms);
 
-        let srcStart = startOverride ?? Math.max(0, snap(t.mix_in_ms));
+        // On a bar line, never before the file starts (a grid can begin before 0:00).
+        let srcStart = startOverride ?? snap(t.mix_in_ms);
+        if (barSrc > 0) while (srcStart < 0) srcStart += barSrc;
+        else srcStart = Math.max(0, srcStart);
         if (srcStart >= t.duration_ms) srcStart = 0;
         startOverride = undefined;
 
