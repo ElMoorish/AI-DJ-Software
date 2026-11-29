@@ -17,6 +17,7 @@ import { BatchItem, BatchKind, BatchRunner } from './database/batch';
 import { LibraryQuery } from './database/libraryQuery';
 import { renderMix, RenderFormat, RenderQuality, RenderTrack } from './audio/render';
 import { backfillFolderGenres } from './database/folderGenre';
+import { backfillMixability } from './audio/mixability';
 import { writeTags } from './database/tagger';
 import { SmartFolderRepository, SmartFolderRule } from './database/smartfolders';
 import { enrichTrack } from './database/musicbrainz';
@@ -115,6 +116,10 @@ async function initBackend() {
     const n = await backfillFolderGenres(db as any);
     if (n) console.log(`[AI DJ] Genre from folder names for ${n} tracks.`);
   } catch (e) { console.warn('[AI DJ] Folder genre backfill failed:', e); }
+  try { await hotCues.syncGridTempos(); } catch (e) { console.warn('[AI DJ] Grid tempo sync failed:', e); }
+  // Mixability (dropouts, bass) for tracks analysed before it existed: ~0.3 s each, in the background.
+  void backfillMixability(db as any).then(n => { if (n) console.log(`[AI DJ] Mixability measured for ${n} tracks.`); })
+    .catch(e => console.warn('[AI DJ] Mixability backfill failed:', e));
   console.log('[AI DJ] All systems initialized.');
 
   // Actively poll the ML sidecar until models are fully loaded into VRAM
@@ -491,6 +496,7 @@ function registerIpcHandlers(win: BrowserWindow) {
         mix_out_ms: at(7) ?? (fallbackOut > 0 ? fallbackOut : duration * 0.8),
         beat_in_ms: at(1),
         transition_ms: pt.transition_duration_ms,
+        grid_locked: !!(structure?.backend as any)?.grid?.lock,
       };
     }));
 

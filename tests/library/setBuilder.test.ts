@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { buildSet, chooseTempo, gridTier, keyScore, orderSet, orderScore, SetCandidate } from '../../src-electron/playlist/setBuilder';
+import { buildSet, chooseTempo, gridTier, keyScore, orderSet, orderScore, sameSong, SetCandidate } from '../../src-electron/playlist/setBuilder';
 
 const locked = { lock: 'kick' as const, regular: true, sharpness: 2.6 };
 let n = 0;
@@ -21,7 +21,8 @@ describe('set builder', () => {
 
   it('grid tiers: kick-locked > regular / unrated > tracker beats', () => {
     expect(gridTier(locked)).toBe(2);
-    expect(gridTier({ lock: 'tracker-phase', regular: true, sharpness: 2 })).toBe(2);
+    expect(gridTier({ lock: 'tracker-phase', regular: true, sharpness: 2 })).toBe(1);      // phase from the tracker
+    expect(gridTier({ lock: 'kick', regular: true, sharpness: 1.7, agreement: 0.7 })).toBe(1);  // uncertain kick lock
     expect(gridTier({ lock: null, regular: true, sharpness: null })).toBe(1);
     expect(gridTier(null)).toBe(1);
     expect(gridTier({ lock: null, regular: false, sharpness: null })).toBe(0);
@@ -88,6 +89,31 @@ describe('set builder', () => {
     expect(r.tracks.length).toBe(5);
     for (let i = 0; i + 1 < r.tracks.length; i++) expect(keyScore(r.tracks[i].key, r.tracks[i + 1].key)).toBeGreaterThan(0);
     expect(r.notes.join(' ')).not.toMatch(/incompatible/);
+  });
+
+  it('leaves out files that are not mixable music, and never uses one song twice', () => {
+    const good = Array.from({ length: 8 }, (_, i) => cand({ title: ['Ember Sky', 'Cold Shoulder', 'Dawn Pillar', 'Night Drive', 'Blue Hour', 'Iron Aurora', 'Dreamers', 'Senta Riddim'][i], mix: { gaps: 0, silenceRatio: 0, quietRatio: 0, bassRatio: 0.8 } }));
+    const acapella = cand({ title: 'Vocals pack acapella', mix: { gaps: 16, silenceRatio: 0.14, quietRatio: 0.04, bassRatio: 0.1 }, grid: { ...locked, sharpness: 5 } });
+    const dupA = cand({ title: 'DJ X - Justin Bieber Faz Seu Retwist Em Sao Paulo Funk 2023', grid: { ...locked, sharpness: 5 } });
+    const dupB = cand({ title: '9. (BONUS) Justin Bieber Faz Seu Retwist Em São Paulo?? Funk 2023', grid: { ...locked, sharpness: 5 } });
+    expect(sameSong(dupA, dupB)).toBe(true);
+    expect(sameSong(good[0], good[1])).toBe(false);
+    const r = buildSet([acapella, dupA, dupB, ...good], { durationMs: 25 * 60_000, lengthOf: ts => ts.length * 4 * 60_000 });
+    const ids = r.tracks.map(t => t.id);
+    expect(ids).not.toContain(acapella.id);
+    expect(ids.includes(dupA.id) && ids.includes(dupB.id)).toBe(false);
+    expect(r.notes.join(' ')).toMatch(/1 file\(s\) left out/);
+  });
+
+  it('tracker-only grids join only when the better ones cannot fill the mix', () => {
+    const locked8 = Array.from({ length: 8 }, (_, i) => cand({ title: `Song ${'abcdefgh'[i]}${'abcdefgh'[i]}${'abcdefgh'[i]}` }));
+    const loose = Array.from({ length: 4 }, (_, i) => cand({ title: `Loose ${'wxyz'[i]}${'wxyz'[i]}${'wxyz'[i]}`, grid: { lock: null, regular: false, sharpness: null } }));
+    const per4 = (ts: SetCandidate[]) => ts.length * 4 * 60_000;
+    const enough = buildSet([...loose, ...locked8], { durationMs: 24 * 60_000, lengthOf: per4 });
+    expect(enough.tracks.every(t => t.grid?.lock)).toBe(true);
+    const short = buildSet([...loose, ...locked8], { durationMs: 40 * 60_000, lengthOf: per4 });
+    expect(short.tracks.length).toBe(10);
+    expect(short.notes.join(' ')).toMatch(/no steady grid/);
   });
 
   it('explains what it could not do', () => {

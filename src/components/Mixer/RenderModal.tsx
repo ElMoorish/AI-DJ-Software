@@ -31,7 +31,7 @@ const FORMATS: FormatOption[] = [
 ];
 
 const QUALITIES: QualityOption[] = [
-    { id: 'high', label: 'Studio', description: 'WAV 24-bit / FLAC 8 / MP3 VBR0' },
+    { id: 'high', label: 'Studio', description: 'WAV 24-bit / FLAC 8 / MP3 320k' },
     { id: 'standard', label: 'Standard', description: 'WAV 16-bit / FLAC 5 / MP3 192k' },
     { id: 'compressed', label: 'Compact', description: 'WAV 16-bit / FLAC 3 / MP3 128k' },
 ];

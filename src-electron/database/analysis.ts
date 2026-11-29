@@ -72,6 +72,11 @@ export class AnalysisManager {
         features.beat_frames_ms ? JSON.stringify(features.beat_frames_ms) : '[]',
       ]);
 
+      // Keep the beat grid's tempo when the track already has one (re-running the feature step
+      // must not bring back its less accurate estimate).
+      await this.db.run(`UPDATE audio_features SET bpm = (SELECT s.bpm FROM track_structure s WHERE s.track_id = ?)
+        WHERE track_id = ? AND EXISTS (SELECT 1 FROM track_structure s WHERE s.track_id = ? AND s.bpm > 0)`, [trackId, trackId, trackId]);
+
       await this.db.run(`
         INSERT OR REPLACE INTO classifications
           (track_id, genre_primary, genre_secondary, mood_primary, mood_secondary, genre_confidence, mood_confidence)

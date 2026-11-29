@@ -7,14 +7,14 @@
  * - Mix points sit on bar lines of each track's beat grid (mixPlan.ts).
  * - Transitions are mixed here at sample accuracy: mids/highs blended, bass
  *   handed over once on a bar line, tracks loudness-matched, master limited.
- * - Beat grids are first locked to each track's kick (tempo and phase).
+ * - Beat grids come from the analysis (locked to each track's kick); unlocked ones get a tempo check.
  *
  * FFmpeg only decodes (and stretches) and encodes. Runs fully locally.
  */
 import { spawn } from 'child_process';
 import * as os from 'os';
 import { planMix, MixPlan, MixTrackInput, PlannedTrack, END_FADE_MS } from './mixPlan';
-import { activeRms, clearKickPhase, CROSSOVER_HZ, kickEnvelope, loudnessGain, LowPassLR4, refineKickGrid, transitionGains } from './mixDsp';
+import { activeRms, CROSSOVER_HZ, kickEnvelope, loudnessGain, LowPassLR4, refineKickGrid, transitionGains } from './mixDsp';
 
 export type RenderFormat = 'wav' | 'mp3' | 'flac';
 export type RenderQuality = 'high' | 'standard' | 'compressed';
@@ -117,42 +117,29 @@ function startEncoder(output: string, format: RenderFormat, quality: RenderQuali
     return { write, end, frames: () => frames, kill: () => proc.kill() };
 }
 
-export interface GridLock {
-    bpmFrom: number; bpmTo: number; sharpness: number;
-    /** Kick's sharpest rise relative to the grid line (measured, not applied). */
-    peakMs?: number;
-    /** Post-stretch correction applied. */
-    residualMs?: number;
-}
+export interface GridLock { bpmFrom: number; bpmTo: number; sharpness: number }
 
 /** Accept a refined tempo only when it folds clearly sharper than the analysed one. */
 const TEMPO_GAIN_MIN = 1.05;
-/** Move the grid onto the kick only when the kick pattern is clear. */
-const PHASE_SHARPNESS_MIN = 1.6;
-/** Share of the clear-kick sections that must agree to move a grid by up to half a beat. */
-const PHASE_AGREEMENT_MIN = 0.7;
+/** Smaller tempo differences are measurement noise, not a wrong grid. */
+const MIN_TEMPO_FIX_BPM = 0.02;
 
 /**
- * Beat-grid check before planning. The analysis puts each grid line on the kick's
- * attack (sidecar `lock_kick_grid`) and is the only source of truth for phase: a
- * second opinion here once moved a track onto a syncopated hit a quarter-beat away.
- * This pass only fixes a clearly wrong tempo, and records where the kick's sharpest
- * rise sits so the post-stretch check can tell what the stretcher moved.
+ * Beat-grid check before planning, for tracks the analysis could not lock to a kick
+ * (`grid_locked` false/unknown). Locked grids are rendered exactly as analysed: a second
+ * opinion here (tempo tweaks of 0.005 BPM, peak-based shifts) measurably added error.
+ * For the others it only fixes a clearly wrong tempo (sharper fold, >= 0.02 BPM off).
  */
 export async function lockGrid(t: RenderTrack, sr: number): Promise<{ track: RenderTrack; lock?: GridLock }> {
-    if (!(t.bpm && t.bpm > 0) || t.first_downbeat_ms == null) return { track: t };
+    if (t.grid_locked || !(t.bpm && t.bpm > 0) || t.first_downbeat_ms == null) return { track: t };
     const fd = Math.max(0, t.first_downbeat_ms);
     const x = await decodeRegion(t.file_path, fd, t.duration_ms, 1, sr);
     const { env, frameMs } = kickEnvelope(x, sr);
     const k = refineKickGrid(env, frameMs, t.bpm);
-    const bpm = k.sharpness >= k.gridSharpness * TEMPO_GAIN_MIN ? k.bpm : t.bpm;
-    const clear = k.sharpness >= PHASE_SHARPNESS_MIN && k.agreement >= PHASE_AGREEMENT_MIN;
+    const bpm = k.sharpness >= k.gridSharpness * TEMPO_GAIN_MIN && Math.abs(k.bpm - t.bpm) >= MIN_TEMPO_FIX_BPM ? k.bpm : t.bpm;
     return {
-        track: { ...t, bpm, first_downbeat_ms: fd, kick_peak_ms: clear ? k.phaseMs : undefined },
-        lock: {
-            bpmFrom: t.bpm, bpmTo: Math.round(bpm * 1000) / 1000, sharpness: Math.round(k.sharpness * 100) / 100,
-            peakMs: clear ? Math.round(k.phaseMs * 10) / 10 : undefined,
-        },
+        track: { ...t, bpm },
+        lock: { bpmFrom: t.bpm, bpmTo: Math.round(bpm * 1000) / 1000, sharpness: Math.round(k.sharpness * 100) / 100 },
     };
 }
 
@@ -165,30 +152,11 @@ export function leadingSilenceFrames(x: Float32Array, sr: number): number {
     return f / sr > 0.25 ? Math.max(0, f - Math.round(0.005 * sr)) : 0;
 }
 
-interface Deck { p: PlannedTrack; buf: Float32Array; gain: number; residualMs: number }
+interface Deck { p: PlannedTrack; buf: Float32Array; gain: number }
 
-/** Largest post-stretch correction (the stretcher moves low kicks by a few tens of ms). */
-const MAX_RESIDUAL_MS = 60;
-
-async function loadDeck(p: PlannedTrack, sr: number, beatMs: number, lockGrids: boolean): Promise<Deck> {
-    let buf = await decodeRegion(p.input.file_path, p.srcStartMs, p.srcEndMs, p.rate, sr);
-    let residualMs = 0;
-    const expected = p.input.kick_peak_ms;
-    if (lockGrids && p.tempoMatched && beatMs > 0 && expected != null && Math.abs(p.rate - 1) > 1e-6) {
-        // Frame 0 is a grid bar line: re-measure the kick as it will be heard (stretched) and
-        // undo whatever the stretcher moved, relative to where it was before stretching.
-        const { env, frameMs } = kickEnvelope(buf, sr);
-        const ph = clearKickPhase(env, frameMs, beatMs);
-        let moved = ph ? ph.phaseMs - expected / p.rate : 0;
-        moved -= Math.round(moved / beatMs) * beatMs;
-        if (ph && ph.agreement >= PHASE_AGREEMENT_MIN && Math.abs(moved) <= MAX_RESIDUAL_MS) {
-            residualMs = moved;
-            const d = Math.round((residualMs / 1000) * sr);
-            if (d > 0) buf = buf.subarray(d * 2);
-            else if (d < 0) { const padded = new Float32Array(buf.length - d * 2); padded.set(buf, -d * 2); buf = padded; }
-        }
-    }
-    return { p, buf, gain: loudnessGain(activeRms(buf), TARGET_RMS), residualMs };
+async function loadDeck(p: PlannedTrack, sr: number): Promise<Deck> {
+    const buf = await decodeRegion(p.input.file_path, p.srcStartMs, p.srcEndMs, p.rate, sr);
+    return { p, buf, gain: loudnessGain(activeRms(buf), TARGET_RMS) };
 }
 
 /** Frame index (into a deck's buffer) of a mix-timeline position. */
@@ -251,8 +219,7 @@ export async function renderMix(opts: RenderOptions): Promise<RenderReport> {
         const pct = (x: number) => 20 + Math.round(x * 77);
 
         onProgress?.(20, tracks[0].title);
-        const beatMs = plan.barMs / 4;
-        let cur = await loadDeck(plan.tracks[0], sr, beatMs, lockGrids);
+        let cur = await loadDeck(plan.tracks[0], sr);
         // No dead air at the start: skip the first track's leading silence (the timeline and
         // report are shifted to match), then a 5 ms fade-in so the first sample never clicks.
         const lead = leadingSilenceFrames(cur.buf, sr);
@@ -266,7 +233,7 @@ export async function renderMix(opts: RenderOptions): Promise<RenderReport> {
             const p = cur.p;
             report.tracks.push({
                 title: p.input.title, artist: p.input.artist, startMs: p.startMs, takeoverMs: p.takeoverMs,
-                rate: p.rate, tempoMatched: p.tempoMatched, gainDb: Math.round(200 * Math.log10(cur.gain)) / 10, grid: locks[i] && { ...locks[i]!, residualMs: Math.round(cur.residualMs * 10) / 10 },
+                rate: p.rate, tempoMatched: p.tempoMatched, gainDb: Math.round(200 * Math.log10(cur.gain)) / 10, grid: locks[i],
             });
             if (i === plan.tracks.length - 1) {
                 const tail = slice(cur, pos, cur.buf.length / 2);
@@ -281,7 +248,7 @@ export async function renderMix(opts: RenderOptions): Promise<RenderReport> {
             await enc.write(slice(cur, pos, frameAt(cur, p.mixOutMs, sr)));
             onProgress?.(pct((i + 0.5) / plan.tracks.length), plan.tracks[i + 1].input.title);
 
-            const next = await loadDeck(plan.tracks[i + 1], sr, beatMs, lockGrids);
+            const next = await loadDeck(plan.tracks[i + 1], sr);
             const out = mixTransition(cur, next, sr);
             await enc.write(out);
             report.transitions.push({

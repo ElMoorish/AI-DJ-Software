@@ -117,6 +117,16 @@ export class HotCueRepository {
         backend_json = excluded.backend_json, analyzed_at = CURRENT_TIMESTAMP`,
       [trackId, a.bpm, a.duration_ms, JSON.stringify(a.beats_ms), JSON.stringify(a.downbeats_ms),
         JSON.stringify(a.sections), a.backend ? JSON.stringify(a.backend) : null]);
+    // One tempo everywhere (library table, filters, playlists): the beat grid's.
+    if (a.bpm > 0) await this.db.run('UPDATE audio_features SET bpm = ? WHERE track_id = ?', [a.bpm, trackId]);
+  }
+
+  /** Make every view's tempo the beat grid's (the feature step's estimate was less accurate). */
+  async syncGridTempos(): Promise<void> {
+    await this.db.run(`
+      UPDATE audio_features SET bpm = (SELECT s.bpm FROM track_structure s WHERE s.track_id = audio_features.track_id)
+      WHERE EXISTS (SELECT 1 FROM track_structure s WHERE s.track_id = audio_features.track_id AND s.bpm > 0
+                    AND ABS(s.bpm - COALESCE(audio_features.bpm, 0)) > 0.001)`);
   }
 
   /** Analysed tracks that have no beat/section analysis yet. */

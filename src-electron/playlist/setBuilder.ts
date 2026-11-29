@@ -9,12 +9,15 @@
  * Pure functions — the sequencer loads the data and persists the result.
  */
 import { foldTempo } from '../audio/mixPlan';
+import { isMixable, Mixability } from '../audio/mixability';
 
 export interface GridQuality {
   /** 'kick' = grid on the kick; 'tracker-phase' = kick tempo, tracker phase (syncopated kicks). */
   lock: 'kick' | 'tracker-phase' | null;
   regular: boolean;
   sharpness: number | null;
+  /** Share of the clear-kick sections that agreed on the phase. */
+  agreement?: number | null;
 }
 
 export interface SetCandidate {
@@ -32,6 +35,8 @@ export interface SetCandidate {
   /** null = analysed before grid quality was recorded. */
   grid: GridQuality | null;
   embedding?: number[] | null;
+  /** Dropouts / bass measured from the audio; null = not measured yet. */
+  mix?: Mixability | null;
 }
 
 export interface SetRequest {
@@ -60,17 +65,43 @@ export const MIN_TRACK_MS = 120_000;
 /** Above this many tracks, ordering uses local search instead of the exact search. */
 const EXACT_ORDER_MAX = 11;
 
-/** Grid tier: 2 = locked to the kick, 1 = regular or not yet rated, 0 = tracker beats only. */
+/** Below these, a kick lock is uncertain (seen: 30-50 ms flams with agreement ~0.7, sharpness ~1.7). */
+export const CONFIDENT_AGREEMENT = 0.85;
+export const CONFIDENT_SHARPNESS = 1.9;
+
+/**
+ * Grid tier: 2 = confidently locked to the kick; 1 = a weaker lock, the tracker's phase on
+ * the kick's tempo (syncopated kicks), a regular grid, or not yet rated; 0 = tracker beats only.
+ */
 export function gridTier(g: GridQuality | null): number {
   if (!g) return 1;
-  if (g.lock) return 2;
-  return g.regular ? 1 : 0;
+  if (g.lock === 'kick' && (g.agreement ?? 1) >= CONFIDENT_AGREEMENT && (g.sharpness ?? 2) >= CONFIDENT_SHARPNESS) return 2;
+  if (g.lock || g.regular) return 1;
+  return 0;
+}
+
+/** Words that say nothing about which song it is. */
+const NOISE = new Set(['official', 'audio', 'video', 'music', 'lyrics', 'lyric', 'visualizer', 'hd', 'hq', 'bonus', 'free', 'feat', 'ft', 'the', 'and']);
+function titleTokens(t: string): Set<string> {
+  const s = t.toLowerCase().replace(/\[[^\]]*\]|\([^)]*\)/g, ' ').replace(/^\s*\d+\s*[.)-]\s*/, '').normalize('NFKD').replace(/[^a-z0-9 ]+/g, ' ');
+  return new Set(s.split(/\s+/).filter(w => w.length >= 3 && !NOISE.has(w)));
+}
+
+/** Two files of the same song (re-uploads, "bonus" copies): never both in one mix. */
+export function sameSong(a: SetCandidate, b: SetCandidate): boolean {
+  const ta = titleTokens(a.title), tb = titleTokens(b.title);
+  if (ta.size >= 3 && tb.size >= 3) {
+    let inter = 0;
+    for (const w of ta) if (tb.has(w)) inter++;
+    if (inter / Math.min(ta.size, tb.size) >= 0.8) return true;
+  }
+  return Math.abs(a.durationMs - b.durationMs) < 2000 && cosine(a.embedding, b.embedding) > 0.995;
 }
 
 function quality(c: SetCandidate): number {
   const tier = gridTier(c.grid);
   const sharp = c.grid?.sharpness ?? 2;
-  return tier === 2 ? 1 + 0.5 * Math.min(1, Math.max(0, (sharp - 1.8) / 1.5)) : tier === 1 ? 0.6 : 0.1;
+  return tier === 2 ? 1 + 0.5 * Math.min(1, Math.max(0, (sharp - 1.8) / 1.5)) : tier === 1 ? 0.2 : -1;
 }
 
 // ── Keys ────────────────────────────────────────────────────────────────
@@ -234,7 +265,9 @@ function popcount(m: number): number { let c = 0; while (m) { m &= m - 1; c++; }
 export function buildSet(all: SetCandidate[], req: SetRequest): SetResult {
   const notes: string[] = [];
   const exclude = new Set(req.excludeIds ?? []);
-  const usable = all.filter(c => !exclude.has(c.id) && c.bpm > 0 && c.durationMs >= MIN_TRACK_MS);
+  const unmixable = all.filter(c => !isMixable(c.mix));
+  if (unmixable.length) notes.push(`${unmixable.length} file(s) left out: dropouts or no kick/bass (acapellas, packs, spoken word)`);
+  const usable = all.filter(c => !exclude.has(c.id) && c.bpm > 0 && c.durationMs >= MIN_TRACK_MS && isMixable(c.mix));
   if (usable.length < 3) throw new Error(`Only ${usable.length} tracks have a beat grid and are at least 2 minutes long. Analyse more tracks (Library → Analyze) or widen the genre filter.`);
 
   // Prefer kick-locked grids; fall back tier by tier only when there aren't enough.
@@ -251,10 +284,11 @@ export function buildSet(all: SetCandidate[], req: SetRequest): SetResult {
   // Choice pool: kick-locked grids first; lower tiers only when the locked ones leave too
   // little room to choose (1.5 x the mix length).
   const pool: SetCandidate[] = [];
-  for (const tier of [2, 1, 0]) {
-    if (pool.length && lengthOf([...seeds, ...pool]) >= target * 1.5) break;
-    pool.push(...inRange.filter(c => gridTier(c.grid) === tier && !seeds.includes(c)));
-  }
+  // Weaker locks join to leave room to choose (1.5 x the length); tracker-only grids
+  // only when the rest cannot fill the mix at all (they put tracks up to a beat off).
+  pool.push(...inRange.filter(c => gridTier(c.grid) === 2 && !seeds.includes(c)));
+  if (lengthOf([...seeds, ...pool]) < target * 1.5) pool.push(...inRange.filter(c => gridTier(c.grid) === 1 && !seeds.includes(c)));
+  if (lengthOf([...seeds, ...pool]) < target) pool.push(...inRange.filter(c => gridTier(c.grid) === 0 && !seeds.includes(c)));
   const everyone = [...seeds, ...pool];
   if (everyone.length < 2) throw new Error(`Not enough tracks around ${tempo.toFixed(1)} BPM to build a mix (found ${everyone.length}).`);
 
@@ -268,7 +302,8 @@ export function buildSet(all: SetCandidate[], req: SetRequest): SetResult {
   const rLo = Math.min(...probe), rHi = Math.max(...probe);
   const targetAt = (f: number) => (rHi - rLo < 1e-6 ? (eLo + eHi) / 2 : eLo + ((req.energyTarget!(f) - rLo) / (rHi - rLo)) * (eHi - eLo));
   const nodeAt = (c: SetCandidate, f: number) => (useEnergy && c.energy != null ? -4 * Math.abs(c.energy - targetAt(f)) : 0);
-  const QUALITY_WEIGHT = 0.5;
+  // Beat alignment is felt more than a key step: a confident grid outweighs a good key match.
+  const QUALITY_WEIGHT = 1.0;
   const total = (seq: SetCandidate[]) => {
     let v = 0;
     for (let k = 0; k < seq.length; k++) {
@@ -287,7 +322,7 @@ export function buildSet(all: SetCandidate[], req: SetRequest): SetResult {
       const last = seq[seq.length - 1], f = Math.min(1, lengthOf(seq) / target);
       let best: SetCandidate | null = null, bv = -Infinity;
       for (const c of everyone) {
-        if (used.has(c.id)) continue;
+        if (used.has(c.id) || seq.some(s => sameSong(s, c))) continue;
         const v = edgeScore(last, c, tempo) + nodeAt(c, f) + QUALITY_WEIGHT * merit(c);
         if (v > bv) { bv = v; best = c; }
       }
@@ -305,7 +340,7 @@ export function buildSet(all: SetCandidate[], req: SetRequest): SetResult {
       for (let a = fixed; a < seq.length; a++) {
         if (mustKeep.has(seq[a].id)) continue;
         for (const u of everyone) {
-          if (seq.includes(u)) continue;
+          if (seq.includes(u) || seq.some((s, k) => k !== a && sameSong(s, u))) continue;
           const cand = seq.slice(); cand[a] = u;
           if (lengthOf(cand) < Math.min(target, lengthOf(seq))) continue;
           const v = total(cand);

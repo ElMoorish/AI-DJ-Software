@@ -376,7 +376,14 @@ const PlaylistView: React.FC = () => {
                 return (
                   <div
                     key={p.playlist_id}
-                    onClick={() => setActivePlaylist(p)}
+                    onClick={async () => {
+                      // The list holds summaries only: load the tracks (a saved mix otherwise looked empty).
+                      setActivePlaylist(p);
+                      try {
+                        const full: Playlist | null = await el.invoke('playlist:get', p.playlist_id);
+                        if (full && useStore.getState().activePlaylist?.playlist_id === p.playlist_id) setActivePlaylist(full);
+                      } catch (e) { console.error('Failed to load playlist:', e); }
+                    }}
                     style={{
                       position: 'relative',
                       padding: '10px 12px',

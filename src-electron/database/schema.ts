@@ -176,6 +176,16 @@ CREATE TABLE IF NOT EXISTS embeddings (
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
+-- Is the file a mixable music track (no dropouts, has a kick/bass)? See audio/mixability.ts.
+CREATE TABLE IF NOT EXISTS track_mixability (
+    track_id TEXT PRIMARY KEY REFERENCES tracks(track_id) ON DELETE CASCADE,
+    gaps INTEGER NOT NULL,
+    silence_ratio REAL NOT NULL,
+    quiet_ratio REAL NOT NULL,
+    bass_ratio REAL NOT NULL,
+    measured_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
 -- 8 hot-cue pads per track. source='user' rows are never overwritten by AI generation.
 CREATE TABLE IF NOT EXISTS hot_cues (
     track_id TEXT NOT NULL REFERENCES tracks(track_id) ON DELETE CASCADE,

@@ -284,6 +284,7 @@ export class PlaylistSequencer {
     const rows = await this.db.all<any>(`
       SELECT t.*, s.bpm AS grid_bpm, s.duration_ms AS grid_duration_ms, s.downbeats_json, s.backend_json,
              f.key_camelot, f.energy, c.genre_primary, c.mood_primary, e.embedding_json,
+             m.gaps AS mix_gaps, m.silence_ratio AS mix_silence, m.quiet_ratio AS mix_quiet, m.bass_ratio AS mix_bass,
              (SELECT position_ms FROM hot_cues h WHERE h.track_id = t.track_id AND h.slot = 0) AS cue_intro,
              (SELECT position_ms FROM hot_cues h WHERE h.track_id = t.track_id AND h.slot = 1) AS cue_beat,
              (SELECT position_ms FROM hot_cues h WHERE h.track_id = t.track_id AND h.slot = 7) AS cue_outro
@@ -292,6 +293,7 @@ export class PlaylistSequencer {
       LEFT JOIN audio_features f ON f.track_id = t.track_id
       LEFT JOIN classifications c ON c.track_id = t.track_id
       LEFT JOIN embeddings e ON e.track_id = t.track_id
+      LEFT JOIN track_mixability m ON m.track_id = t.track_id
       WHERE s.bpm > 0`);
 
     // Genre: exact matches when the library has them (folder genres are exact), else the aliases.
@@ -311,12 +313,13 @@ export class PlaylistSequencer {
       byId.set(r.track_id, r);
       const backend = parse<any>(r.backend_json, {});
       const grid: GridQuality | null = backend?.grid
-        ? { lock: backend.grid.lock ?? null, regular: !!backend.grid.regular, sharpness: backend.grid.sharpness ?? null } : null;
+        ? { lock: backend.grid.lock ?? null, regular: !!backend.grid.regular, sharpness: backend.grid.sharpness ?? null, agreement: backend.grid.agreement ?? null } : null;
       const duration = r.grid_duration_ms || r.duration_ms;
       return {
         id: r.track_id, title: r.title, bpm: r.grid_bpm, key: r.key_camelot ?? null, energy: r.energy ?? null,
         durationMs: duration, mixInMs: r.cue_intro ?? 0, mixOutMs: r.cue_outro ?? duration * 0.8,
         grid, embedding: parse<number[] | null>(r.embedding_json, null),
+        mix: r.mix_gaps == null ? null : { gaps: r.mix_gaps, silenceRatio: r.mix_silence, quietRatio: r.mix_quiet, bassRatio: r.mix_bass },
       };
     });
 

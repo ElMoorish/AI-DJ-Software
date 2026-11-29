@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { assessMixability, saveMixability } from '../audio/mixability';
 import { DatabaseManager } from './index';
 import { HotCueRepository } from './hotcues';
 import { StructureAnalysis, generateHotCues } from '../../src/audio/cues';
@@ -108,6 +109,8 @@ export class StructureAnalyzer {
       const result = job.result;
       await this.cues.saveStructure(trackId, result);
       await this.cues.saveAiCues(trackId, generateHotCues(result));
+      try { await saveMixability(this.db as any, trackId, await assessMixability(track.file_path, result.duration_ms)); }
+      catch (e) { console.warn('[Structure] mixability not measured:', (e as Error).message); }
       // Beat This! tempo is more precise than the spectral estimate.
       if (result.bpm > 0 && result.backend?.beats === 'beat_this') {
         await this.db.run('UPDATE audio_features SET bpm = ?, bpm_confidence = ? WHERE track_id = ?', [result.bpm, 0.95, trackId]);

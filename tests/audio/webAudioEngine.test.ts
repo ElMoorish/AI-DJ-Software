@@ -105,7 +105,9 @@ describe('AudioEngine transport on the audio clock', () => {
     ctx.currentTime = 2;
     const old = ctx.sources[0];
     const latency = engine.seek('A', 61_000);
-    expect(latency).toBeLessThan(5);
+    // One cold seek can include JIT warm-up or a GC pause; the 5 ms budget is checked
+    // statistically (p99 over 1,000 seeks) in the test below. This only catches a real stall.
+    expect(latency).toBeLessThan(50);
     expect(ctx.sources).toHaveLength(2);
     const fresh = ctx.sources[1];
     expect(fresh.startedAt).toEqual({ when: 2, offset: 61 });
