@@ -497,6 +497,7 @@ function registerIpcHandlers(win: BrowserWindow) {
         beat_in_ms: at(1),
         transition_ms: pt.transition_duration_ms,
         grid_locked: !!(structure?.backend as any)?.grid?.lock,
+        audible_end_ms: (await db.get<{ audible_end_ms: number | null }>('SELECT audible_end_ms FROM track_mixability WHERE track_id = ?', [id]))?.audible_end_ms ?? undefined,
       };
     }));
 

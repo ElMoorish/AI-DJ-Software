@@ -211,4 +211,5 @@ export const COLUMN_MIGRATIONS: string[] = [
     `ALTER TABLE audio_features ADD COLUMN phrase_boundaries_json TEXT`,
     `ALTER TABLE audio_features ADD COLUMN vocal_segments_json TEXT`,
     `ALTER TABLE audio_features ADD COLUMN beatgrid_json TEXT`,
+    `ALTER TABLE track_mixability ADD COLUMN audible_end_ms REAL`,
 ];

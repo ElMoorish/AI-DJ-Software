@@ -77,7 +77,7 @@ export function useHotCues(deck: DeckId) {
     engine.setBeatGrid(deck, structure ? { bpm: structure.bpm, beats_ms: structure.beats_ms, downbeats_ms: structure.downbeats_ms } : null);
   }, [deck, structure]);
   useEffect(() => {
-    getAudioEngine().setTransitionPoints(deck, { introMs: cues[0]?.position_ms ?? null, outroMs: cues[7]?.position_ms ?? null });
+    getAudioEngine().setTransitionPoints(deck, { introMs: cues[0]?.position_ms ?? null, outroMs: cues[7]?.position_ms ?? null, beatMs: cues[1]?.position_ms ?? null });
   }, [deck, cues, structure]);
 
   /**

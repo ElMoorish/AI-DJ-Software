@@ -22,6 +22,8 @@ export interface MixTrackInput {
     mix_out_ms: number;
     /** Where the full beat comes in (BEAT cue): limits how long the intro overlap may be. */
     beat_in_ms?: number;
+    /** Where the audio ends for mixing (before the file's own fade-out); default: duration. */
+    audible_end_ms?: number;
     /** Requested length of the transition into the next track. */
     transition_ms: number;
     /** The analysis locked this grid to the kick: render it exactly as analysed. */
@@ -142,7 +144,11 @@ export function planMix(inputs: MixTrackInput[]): MixPlan {
         const minMixOut = srcStart + prevTransitionMs * rate + MIN_SOLO_BARS * barSrcOrDefault;
         let srcMixOut = snap(t.mix_out_ms);
         if (!(srcMixOut >= minMixOut)) srcMixOut = snap(minMixOut + barSrcOrDefault / 2);
-        srcMixOut = Math.min(srcMixOut, t.duration_ms);
+        // A transition out must be over before the track's own fade-out.
+        const usableEnd = Math.min(t.duration_ms, t.audible_end_ms && t.audible_end_ms > 0 ? t.audible_end_ms : t.duration_ms);
+        // Clamped to the last bar line before the usable end: a mix-out off the grid would
+        // shift every later track off the master grid.
+        if (srcMixOut > usableEnd) srcMixOut = barSrc > 0 ? fd + Math.floor((usableEnd - fd) / barSrc + 1e-9) * barSrc : usableEnd;
 
         let bars = 0;
         let transitionMs = 0;
@@ -154,13 +160,13 @@ export function planMix(inputs: MixTrackInput[]): MixPlan {
                 bars = Math.min(MAX_TRANSITION_BARS, Math.max(MIN_TRANSITION_BARS, requested));
                 // Outgoing: the audio left after the mix-out point. Too little → start the mix
                 // earlier, by whole 8-bar phrases, as long as the track still plays on its own.
-                let tailBars = Math.floor((t.duration_ms - srcMixOut) / rate / barMs);
+                let tailBars = Math.floor((usableEnd - srcMixOut) / rate / barMs);
                 const want = Math.min(bars, MIN_TRANSITION_BARS * 4);
                 while (tailBars < want) {
                     const earlier = srcMixOut - PHRASE_BARS * barSrc;
                     if (earlier < minMixOut) break;
                     srcMixOut = earlier;
-                    tailBars = Math.floor((t.duration_ms - srcMixOut) / rate / barMs);
+                    tailBars = Math.floor((usableEnd - srcMixOut) / rate / barMs);
                 }
                 // Incoming: its full beat (BEAT cue) should land as this track leaves, so the
                 // overlap is the intro's last `bars` bars — no longer than the intro the file has.
@@ -187,7 +193,7 @@ export function planMix(inputs: MixTrackInput[]): MixPlan {
         const startMs = timeline;
         const mixOutMs = startMs + (srcMixOut - srcStart) / rate;
         const srcEnd = next
-            ? Math.min(t.duration_ms, srcMixOut + transitionMs * rate)
+            ? Math.min(usableEnd, srcMixOut + transitionMs * rate)
             : t.duration_ms;
 
         planned.push({

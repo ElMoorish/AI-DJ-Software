@@ -13,6 +13,7 @@ How the app builds and renders a mix on its own, and how that was verified.
 | Genre | `src-electron/database/folderGenre.ts` | The classifier models are not shipped: the genre folder's name is used (backfilled at start-up). |
 | Embedding | `embeddings` table | Spectral fallback (CLAP model not shipped); stored in SQLite, Qdrant optional. |
 | Mixability | `src-electron/audio/mixability.ts`, `track_mixability` | Dropouts (≥ 0.4 s under −45 dBFS), silent/quiet share, bass ratio. Excludes acapellas, packs, tracks with long silences. Measured after each analysis and in the background at start-up (~0.3 s/track). |
+| Usable end | `track_mixability.audible_end_ms` | Last 0.5 s within 6 dB of the body: the file's own fade-out comes after it (52 % of the library fades for more than 5 s). A transition out must be over before it. |
 
 The library's tempo column is the beat grid's tempo (`audio_features.bpm` is synced to it).
 
@@ -30,11 +31,22 @@ The library's tempo column is the beat grid's tempo (`audio_features.bpm` is syn
 
 - One master tempo (median); Rubber Band stretch, key kept (measured ±2.4 ms on kicks at ±4 %).
 - Grids rendered exactly as analysed when kick-locked; other tracks get a tempo check only.
-- Mix points on bar lines; transitions 4–32 bars; the incoming BEAT cue lands as the transition ends; bass handed over on that drop.
+- Mix points on bar lines; transitions 4–32 bars, over before the outgoing track's own fade-out; the incoming BEAT cue lands as the transition ends; bass handed over on that drop.
 - Loudness matched; first track's lead-in silence skipped; 4× oversampled limiter at −1.5 dB.
 - A `.cue` sheet next to the file, indexed where each track takes over.
 
-## 4. Verification (file only: MP3 + `.cue`)
+## 4. Live Auto Mix (decks, `src/audio/webAudioEngine.ts`, `sync.ts` `planTransition`)
+
+Same rules as the renderer, scheduled on the audio clock:
+
+- Starts on the outgoing OUTRO downbeat (or the next 8-bar phrase); when the track's usable end leaves too little room, the start moves back by 8-bar phrases while still ahead of the playhead.
+- Drop-aligned when the incoming track has a BEAT cue with 8+ bars of intro: it enters so the BEAT cue lands as the blend ends; bass handed over during the last beat, outgoing level whole until its last bar. Otherwise it enters at INTRO with the bass swap half way.
+- Levels: incoming up over the first ¾ (`blendGains`); tempo-matched with the PI phase lock.
+- Auto gain on every deck (`src/audio/autoGain.ts`): the renderer's loudness target, ±9 dB.
+
+Live recordings (master output, frame-stamped AudioWorklet): phase-lock error 0 ms, the kick at the same offset before/during/after the blend, loudness dips 1.1–1.9 LU (a pre-drop break in one track aside).
+
+## 5. Verification (file only: MP3 + `.cue`)
 
 Kick-attack position per track (solo parts) against one master grid, dropouts, short-term loudness around each track change, true peak. Four 30-minute "Build Up" mixes generated and rendered from the UI:
 

@@ -284,7 +284,7 @@ export class PlaylistSequencer {
     const rows = await this.db.all<any>(`
       SELECT t.*, s.bpm AS grid_bpm, s.duration_ms AS grid_duration_ms, s.downbeats_json, s.backend_json,
              f.key_camelot, f.energy, c.genre_primary, c.mood_primary, e.embedding_json,
-             m.gaps AS mix_gaps, m.silence_ratio AS mix_silence, m.quiet_ratio AS mix_quiet, m.bass_ratio AS mix_bass,
+             m.gaps AS mix_gaps, m.silence_ratio AS mix_silence, m.quiet_ratio AS mix_quiet, m.bass_ratio AS mix_bass, m.audible_end_ms,
              (SELECT position_ms FROM hot_cues h WHERE h.track_id = t.track_id AND h.slot = 0) AS cue_intro,
              (SELECT position_ms FROM hot_cues h WHERE h.track_id = t.track_id AND h.slot = 1) AS cue_beat,
              (SELECT position_ms FROM hot_cues h WHERE h.track_id = t.track_id AND h.slot = 7) AS cue_outro
@@ -330,6 +330,7 @@ export class PlaylistSequencer {
         title: r.title, artist: r.artist, file_path: r.file_path, duration_ms: c.durationMs, bpm: c.bpm,
         first_downbeat_ms: parse<number[]>(r.downbeats_json, []).find(d => d >= 0),
         mix_in_ms: c.mixInMs, mix_out_ms: c.mixOutMs, beat_in_ms: r.cue_beat ?? undefined, transition_ms: 0,
+        audible_end_ms: r.audible_end_ms ?? undefined,
       };
     };
     const set = buildSet(candidates, {

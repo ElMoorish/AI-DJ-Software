@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { AudioEngine } from '../../src/audio/webAudioEngine';
 import { DECLICK_SEC } from '../../src/audio/params';
-import { BeatGrid, beatInBar, ctxAtPos } from '../../src/audio/sync';
+import { BeatGrid, beatInBar, blendGains, ctxAtPos } from '../../src/audio/sync';
 import { FakeAudioBuffer, FakeAudioContext, FakeGain, ParamEvent } from './fakeAudio';
 
 const PREROLL = 0.015;
@@ -196,7 +196,7 @@ describe('auto mix', () => {
     await engine.dispose();
   });
 
-  it('schedules an equal-power crossfader sweep and a bass swap on the mid-blend downbeat', async () => {
+  it('schedules the renderer level shape and a bass swap on the mid-blend downbeat', async () => {
     const { engine, plan } = await mixing();
     const curve = (d: 'A' | 'B') => xfadeOf(engine, d).gain.events.find((e: ParamEvent) => e.kind === 'curve') as Extract<ParamEvent, { kind: 'curve' }>;
     for (const d of ['A', 'B'] as const) {
@@ -206,11 +206,48 @@ describe('auto mix', () => {
     const a = curve('A').values, b = curve('B').values;
     expect(a[0]).toBeCloseTo(1, 6); expect(a.at(-1)!).toBeCloseTo(0, 6);
     expect(b[0]).toBeCloseTo(0, 6); expect(b.at(-1)!).toBeCloseTo(1, 6);
-    for (let i = 0; i < a.length; i++) expect(a[i] ** 2 + b[i] ** 2).toBeCloseTo(1, 5);
+    // Incoming up over the first 3/4, outgoing whole until 1/4 in (no BEAT cue: not drop-aligned).
+    for (let i = 0; i < a.length; i++) {
+      const g = blendGains(i / (a.length - 1), 0.25);
+      expect(a[i]).toBeCloseTo(g.out, 6);
+      expect(b[i]).toBeCloseTo(g.in, 6);
+    }
     const q = plan.beatSec / 8;
     expect(autoLowOf(engine, 'B').gain.events.at(-1)).toEqual({ kind: 'linearRamp', value: 0, time: plan.swapCtx + q });
     expect(autoLowOf(engine, 'A').gain.events.at(-1)).toEqual({ kind: 'linearRamp', value: -40, time: plan.swapCtx + q });
     expect(plan.swapCtx).toBeCloseTo(plan.startCtx + 8 * plan.barSec, 9);    // a downbeat, mid-blend
+    await engine.dispose();
+  });
+
+  it('drop-aligned: the BEAT cue of B lands as the blend ends, A stays whole to its last bar, bass on the drop', async () => {
+    const { ctx, engine } = setup();
+    const gA = grid(124, 110, 990);
+    const gB = grid(128, 112, 1810);
+    load(engine, 'A', gA);
+    load(engine, 'B', gB);
+    engine.setCrossfader(0);
+    await engine.play('A');
+    ctx.currentTime = 60;
+    engine.setTransitionPoints('B', { introMs: gB.downbeats_ms[0], outroMs: null, beatMs: gB.downbeats_ms[32] });
+    const res = engine.startAutoMix('A', 'B', { bars: 16, outroMs: gA.downbeats_ms[80] });
+    if (!res.ok) throw new Error(res.reason);
+    const plan = res.plan;
+    expect(plan.dropAligned).toBe(true);
+    // B enters 16 bars before its BEAT cue; that cue is heard exactly at the end of the blend.
+    const bA = anchorOf(engine, 'B');
+    const beatHeard = bA.contextTime + (gB.downbeats_ms[32] / 1000 - bA.positionSec) / bA.rate;
+    expect(beatHeard).toBeCloseTo(plan.endCtx, 9);
+    // A's level is untouched until its last bar; B is fully up by 3/4.
+    const curve = (d: 'A' | 'B') => (xfadeOf(engine, d).gain.events.find((e: ParamEvent) => e.kind === 'curve') as any).values as Float32Array;
+    const a = curve('A'), b = curve('B'), n = a.length;
+    const lastBar = 1 - 1 / plan.bars;
+    for (let i = 0; i < n; i++) if (i / (n - 1) < lastBar - 1e-9) expect(a[i]).toBeCloseTo(1, 6);
+    expect(a[n - 1]).toBeCloseTo(0, 6);
+    expect(b[Math.ceil(0.75 * (n - 1))]).toBeCloseTo(1, 3);
+    // Bass hand-over over the last beat, finished on the drop.
+    expect(autoLowOf(engine, 'B').gain.events.at(-1)).toEqual({ kind: 'linearRamp', value: 0, time: plan.endCtx });
+    expect(autoLowOf(engine, 'A').gain.events.at(-1)).toEqual({ kind: 'linearRamp', value: -40, time: plan.endCtx });
+    expect(plan.swapCtx).toBeCloseTo(plan.endCtx - plan.beatSec, 9);
     await engine.dispose();
   });
 

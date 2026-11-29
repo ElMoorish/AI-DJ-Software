@@ -33,6 +33,7 @@
  * continuity, so it cannot click.
  */
 import { DeckState } from '../types';
+import { activeRms, audibleEndSec, autoGainDb } from './autoGain';
 import { PcmCache, PcmCacheStats, DEFAULT_PCM_CACHE_BYTES } from './pcmCache';
 import {
   LoopWindow, TransportAnchor, beatsToSec, clampSeek, makeLoopWindow, positionAt, reanchor,
@@ -43,7 +44,7 @@ import {
 } from './params';
 import {
   BeatGrid, TEMPO_MAX, TEMPO_MIN, TransitionPlan, barIndexAt, beatIndexAt, beatInBar, ctxAtPos,
-  PllState, isUsableGrid, matchTempo, msAtBarIndex, msAtBeatIndex, planTransition, pllStep, regularizeGrid, wrapPhase,
+  PllState, isUsableGrid, matchTempo, msAtBarIndex, msAtBeatIndex, planTransition, blendGains, pllStep, regularizeGrid, wrapPhase,
 } from './sync';
 import { WaveformBins, computeWaveform } from './waveformData';
 import {
@@ -83,6 +84,8 @@ export interface EngineDeckState extends Omit<DeckState, 'position_ms'> {
   key_lock: boolean;
   /** The pitch-corrected path is currently audible (rate ≠ 1 and key lock on). */
   key_lock_engaged: boolean;
+  /** Auto gain applied to this track (dB). */
+  auto_gain_db: number;
 }
 
 export type JumpQuantize = 'auto' | 'beat' | 'bar' | 'off';
@@ -154,6 +157,11 @@ interface DeckChannel {
   shifter: PitchShifter | null;
   keyLock: boolean;
   klEngaged: boolean;
+  /** Auto gain: brings every track to the same loudness (see autoGain.ts). */
+  trim: GainNode;
+  autoGainDb: number;
+  /** End of the audio for mixing (before the file's own fade-out), ms. */
+  audibleEndMs: number;
   fader: GainNode;
   xfade: GainNode;
 
@@ -183,6 +191,8 @@ interface DeckChannel {
   /** INTRO / OUTRO cue positions (ms) used by auto-mix when none are passed. */
   introMs: number | null;
   outroMs: number | null;
+  /** BEAT cue: where the full beat comes in (auto-mix lands it as the blend ends). */
+  beatMs: number | null;
   /** Context time of the last phase-lock step (for its dt). */
   pllLastCtx: number;
   eqDb: Record<EqBand, number>;
@@ -222,7 +232,7 @@ function emptySnapshot(deck: DeckId): EngineDeckState {
     is_playing: false, volume: 1, eq_low: 0, eq_mid: 0, eq_high: 0, cue_point_ms: 0,
     loop_start_ms: null, loop_end_ms: null, loop_active: false,
     load_status: 'empty', load_error: null, sample_rate: 0, playback_rate: 1,
-    tempo: 1, sync: false, has_grid: false, key_lock: true, key_lock_engaged: false,
+    tempo: 1, sync: false, has_grid: false, key_lock: true, key_lock_engaged: false, auto_gain_db: 0,
   };
 }
 const EMPTY_DECK_SNAPSHOT: Record<DeckId, EngineDeckState> = { A: emptySnapshot('A'), B: emptySnapshot('B') };
@@ -329,6 +339,7 @@ export class AudioEngine {
       ch.grid = null;
       ch.introMs = null;
       ch.outroMs = null;
+      ch.beatMs = null;
       ch.sync = false;
     }
     ch.status = 'loading';
@@ -502,7 +513,7 @@ export class AudioEngine {
         ch.buffer ? ch.buffer.duration * 1000 : undefined).grid
       : null;
     if (!ch.grid) ch.sync = false;
-    if (!ch.grid) { ch.introMs = null; ch.outroMs = null; }
+    if (!ch.grid) { ch.introMs = null; ch.outroMs = null; ch.beatMs = null; }
     this.emitDeck(ch);
   }
 
@@ -515,10 +526,11 @@ export class AudioEngine {
   }
 
   /** INTRO / OUTRO points of the loaded track (from its hot cues), used by auto-mix. */
-  setTransitionPoints(deck: DeckId, pts: { introMs: number | null; outroMs: number | null }): void {
+  setTransitionPoints(deck: DeckId, pts: { introMs: number | null; outroMs: number | null; beatMs?: number | null }): void {
     const ch = this.channels()[deck];
     ch.introMs = pts.introMs;
     ch.outroMs = pts.outroMs;
+    ch.beatMs = pts.beatMs ?? null;
   }
 
   /** The deck's beat grid as used for quantise/SYNC (constant-tempo when the track is steady). */
@@ -637,7 +649,7 @@ export class AudioEngine {
    * downbeat; the outgoing deck stops when the blend ends. All of it is
    * scheduled on the audio clock up front.
    */
-  startAutoMix(from: DeckId, to: DeckId, opts: { bars?: number; outroMs?: number | null; introMs?: number | null } = {}):
+  startAutoMix(from: DeckId, to: DeckId, opts: { bars?: number; outroMs?: number | null; introMs?: number | null; beatMs?: number | null } = {}):
     { ok: true; plan: TransitionPlan } | { ok: false; reason: string } {
     const ctx = this.context();
     const f = this.channels()[from];
@@ -651,8 +663,10 @@ export class AudioEngine {
 
     const plan = planTransition({
       earliestCtx: Math.max(ctx.currentTime + 0.1, f.anchor.contextTime),
-      from: { anchor: f.anchor, grid: f.grid, durationMs: f.buffer.duration * 1000, outroMs: opts.outroMs !== undefined ? opts.outroMs : f.outroMs },
-      to: { grid: t.grid, durationMs: t.buffer.duration * 1000, introMs: opts.introMs !== undefined ? opts.introMs : t.introMs },
+      // The outgoing track's usable end: the blend must be over before its own fade-out.
+      from: { anchor: f.anchor, grid: f.grid, durationMs: Math.min(f.buffer.duration * 1000, f.audibleEndMs || Infinity), outroMs: opts.outroMs !== undefined ? opts.outroMs : f.outroMs },
+      to: { grid: t.grid, durationMs: t.buffer.duration * 1000, introMs: opts.introMs !== undefined ? opts.introMs : t.introMs,
+        beatMs: opts.beatMs !== undefined ? opts.beatMs : t.beatMs },
       bars: opts.bars ?? 16,
     });
     if (!plan) return { ok: false, reason: 'Tempos too far apart, or too little track left to blend' };
@@ -670,27 +684,39 @@ export class AudioEngine {
     t.sync = true;
     this.updateKeyLock(t, ctx.currentTime, true);
     const now = ctx.currentTime;
-    const q = plan.beatSec / 8;
+    // Bass hand-over, once: over the last beat before the drop when drop-aligned (so two kicks
+    // and two bass lines never play together), else a short swap on the mid-blend downbeat.
+    const swapFrom = plan.dropAligned ? plan.swapCtx : plan.swapCtx - plan.beatSec / 8;
+    const swapTo = plan.dropAligned ? plan.endCtx : plan.swapCtx + plan.beatSec / 8;
     t.autoLow.gain.cancelScheduledValues(now);
     t.autoLow.gain.setValueAtTime(BASS_KILL_DB, now);
-    t.autoLow.gain.setValueAtTime(BASS_KILL_DB, plan.swapCtx - q);
-    t.autoLow.gain.linearRampToValueAtTime(0, plan.swapCtx + q);
+    t.autoLow.gain.setValueAtTime(BASS_KILL_DB, swapFrom);
+    t.autoLow.gain.linearRampToValueAtTime(0, swapTo);
     f.autoLow.gain.cancelScheduledValues(now);
     f.autoLow.gain.setValueAtTime(0, now);
-    f.autoLow.gain.setValueAtTime(0, plan.swapCtx - q);
-    f.autoLow.gain.linearRampToValueAtTime(BASS_KILL_DB, plan.swapCtx + q);
+    f.autoLow.gain.setValueAtTime(0, swapFrom);
+    f.autoLow.gain.linearRampToValueAtTime(BASS_KILL_DB, swapTo);
     const entry = this.withPreroll(t, plan.toOffsetMs / 1000, plan.startCtx);
     this.startSource(t, entry.offsetSec, entry.when);
     t.playing = true;
 
-    // Crossfader sweep from wherever it is to the incoming side.
+    // Levels, the renderer's shape: the incoming track rises over the first 3/4 of the blend;
+    // the outgoing one stays whole until 1/4 in (or its last bar when drop-aligned), then fades.
+    // The crossfader (UI) follows linearly from where it is to the incoming side.
     const xfFrom = this.crossfader;
     const xfTo = to === 'B' ? 1 : 0;
+    const [a0, b0] = crossfadeGains(xfFrom, this.crossfaderCurve);
+    const [a1, b1] = crossfadeGains(xfTo, this.crossfaderCurve);
+    const blendSec = plan.endCtx - plan.startCtx;
+    const aFadeStart = plan.dropAligned ? Math.max(0.25, 1 - (4 * plan.beatSec) / blendSec) : 0.25;
     const curveA = new Float32Array(CURVE_POINTS);
     const curveB = new Float32Array(CURVE_POINTS);
     for (let i = 0; i < CURVE_POINTS; i++) {
-      const x = xfFrom + (xfTo - xfFrom) * (i / (CURVE_POINTS - 1));
-      [curveA[i], curveB[i]] = crossfadeGains(x, this.crossfaderCurve);
+      const g = blendGains(i / (CURVE_POINTS - 1), aFadeStart);
+      const [gOut, gIn] = [g.out, g.in];
+      const fromIsA = from === 'A';
+      curveA[i] = fromIsA ? a1 + (a0 - a1) * gOut : a0 + (a1 - a0) * gIn;
+      curveB[i] = fromIsA ? b0 + (b1 - b0) * gIn : b1 + (b0 - b1) * gOut;
     }
     const decks = this.decks!;
     for (const [ch, curve] of [[decks.A, curveA], [decks.B, curveB]] as const) {
@@ -1037,6 +1063,7 @@ export class AudioEngine {
     autoLow.type = 'lowshelf';
     autoLow.frequency.value = AUTO_LOW_HZ;
     autoLow.gain.value = 0;
+    const trim = ctx.createGain();
     const fader = ctx.createGain();
     const xfade = ctx.createGain();
     dryGain.connect(eqLow);
@@ -1044,18 +1071,19 @@ export class AudioEngine {
     eqLow.connect(eqMid);
     eqMid.connect(eqHigh);
     eqHigh.connect(autoLow);
-    autoLow.connect(fader);
+    autoLow.connect(trim);
+    trim.connect(fader);
     fader.connect(xfade);
     xfade.connect(master);
 
     const ch: DeckChannel = {
       id, meta: null, buffer: null, status: 'empty', error: null, loadToken: 0,
-      source: null, sourceGain: null, eqLow, eqMid, eqHigh, autoLow, fader, xfade,
+      source: null, sourceGain: null, eqLow, eqMid, eqHigh, autoLow, trim, autoGainDb: 0, audibleEndMs: 0, fader, xfade,
       klIn, dryDelay, dryGain, wetGain, shifter: null, keyLock: true, klEngaged: false,
       playing: false, anchor: { contextTime: 0, positionSec: 0, rate: 1 }, prev: null,
       pausedSec: 0, cueSec: 0, loop: null, loopActive: false, rate: 1,
       tempo: 1, nudge: 1, pll: 1, tempoRatio: 1, sync: false, grid: null,
-      pllState: { integral: 0 }, pllLastCtx: 0, introMs: null, outroMs: null,
+      pllState: { integral: 0 }, pllLastCtx: 0, introMs: null, outroMs: null, beatMs: null,
       eqDb: { low: 0, mid: 0, high: 0 }, volume: 1,
       snapshot: undefined as unknown as EngineDeckState,
     };
@@ -1067,6 +1095,14 @@ export class AudioEngine {
     ch.meta = meta;
     ch.buffer = buffer;
     ch.status = 'ready';
+    // Auto gain (same loudness target as the offline renderer).
+    const chans = typeof (buffer as any).getChannelData === 'function'
+      ? Array.from({ length: buffer.numberOfChannels }, (_, i) => buffer.getChannelData(i)) : [];
+    ch.autoGainDb = chans.length ? autoGainDb(activeRms(chans, buffer.sampleRate)) : 0;
+    ch.audibleEndMs = chans.length ? audibleEndSec(chans, buffer.sampleRate) * 1000 : buffer.duration * 1000;
+    const now = this.ctx ? this.ctx.currentTime : 0;
+    ch.trim.gain.cancelScheduledValues(now);
+    ch.trim.gain.setTargetAtTime(10 ** (ch.autoGainDb / 20), now, 0.02);
     ch.error = null;
     ch.pausedSec = 0;
     ch.cueSec = 0;
@@ -1328,6 +1364,7 @@ export class AudioEngine {
       has_grid: !!ch.grid,
       key_lock: ch.keyLock,
       key_lock_engaged: ch.klEngaged,
+      auto_gain_db: Math.round(ch.autoGainDb * 10) / 10,
     };
   }
 

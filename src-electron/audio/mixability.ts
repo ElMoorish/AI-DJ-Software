@@ -15,6 +15,8 @@ export interface Mixability {
   silenceRatio: number;
   quietRatio: number;
   bassRatio: number;
+  /** End of the audio for mixing (ms): the last 0.5 s within 6 dB of the body; the file's fade-out comes after. */
+  audibleEndMs?: number;
 }
 
 const SR = 11025;
@@ -46,6 +48,13 @@ export function measureMixability(x: Float32Array, sr: number): Mixability {
     if (secN >= sr) { dbPerSecond.push(10 * Math.log10(secAcc / secN + 1e-12)); secAcc = 0; secN = 0; }
   }
   if (run >= 4) gaps++;
+  // Audible end: last 0.5 s block (whole file) within 6 dB of the body.
+  const half = Math.round(sr * 0.5), blocks: number[] = [];
+  for (let i = 0; i < n; i += half) {
+    let s2 = 0; const e = Math.min(n, i + half);
+    for (let j = i; j < e; j++) s2 += mono[j] * mono[j];
+    blocks.push(10 * Math.log10(s2 / Math.max(1, e - i) + 1e-12));
+  }
   const sorted = [...dbPerSecond].sort((p, q) => p - q);
   const body = sorted[Math.floor(sorted.length * 0.6)] ?? -100;          // loudness of the body
   const quiet = dbPerSecond.filter(d => d < body - 20).length;
@@ -54,6 +63,12 @@ export function measureMixability(x: Float32Array, sr: number): Mixability {
     silenceRatio: frames ? silentFrames / frames : 1,
     quietRatio: dbPerSecond.length ? quiet / dbPerSecond.length : 1,
     bassRatio: sumAll > 0 ? Math.sqrt(sumLow / sumAll) : 0,
+    audibleEndMs: (() => {
+      const bodyDb = [...blocks].sort((p, q) => p - q)[Math.floor(blocks.length * 0.6)] ?? -120;
+      let last = blocks.length - 1;
+      while (last > 0 && blocks[last] < bodyDb - 6) last--;
+      return Math.min((n / sr) * 1000, (last + 1) * 500);
+    })(),
   };
 }
 
@@ -79,8 +94,8 @@ interface Db {
 }
 
 export async function saveMixability(db: Db, trackId: string, m: Mixability): Promise<void> {
-  await db.run(`INSERT OR REPLACE INTO track_mixability (track_id, gaps, silence_ratio, quiet_ratio, bass_ratio, measured_at)
-                VALUES (?, ?, ?, ?, ?, ?)`, [trackId, m.gaps, m.silenceRatio, m.quietRatio, m.bassRatio, new Date().toISOString()]);
+  await db.run(`INSERT OR REPLACE INTO track_mixability (track_id, gaps, silence_ratio, quiet_ratio, bass_ratio, audible_end_ms, measured_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)`, [trackId, m.gaps, m.silenceRatio, m.quietRatio, m.bassRatio, m.audibleEndMs ?? null, new Date().toISOString()]);
 }
 
 /** Measure every track that has a beat grid but no mixability yet (background, one at a time). */
@@ -89,7 +104,7 @@ export async function backfillMixability(db: Db, onEach?: (done: number, total: 
     SELECT t.track_id, t.file_path, COALESCE(s.duration_ms, t.duration_ms) AS duration_ms
     FROM tracks t JOIN track_structure s ON s.track_id = t.track_id
     LEFT JOIN track_mixability m ON m.track_id = t.track_id
-    WHERE m.track_id IS NULL`);
+    WHERE m.track_id IS NULL OR m.audible_end_ms IS NULL`);
   let done = 0;
   for (const r of rows) {
     try { await saveMixability(db, r.track_id, await assessMixability(r.file_path, r.duration_ms)); }

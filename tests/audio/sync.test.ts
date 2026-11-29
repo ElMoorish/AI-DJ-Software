@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   BeatGrid, beatIndexAt, beatInBar, ctxAtPos, equalPowerCurves, fractionalIndex, matchTempo,
-  msAtBeatIndex, phaseCorrection, planTransition, posAtCtx, timeAtIndex, wrapPhase, pllStep, regularizeGrid,
+  msAtBeatIndex, phaseCorrection, planTransition, posAtCtx, timeAtIndex, wrapPhase, pllStep, regularizeGrid, blendGains,
   PLL_MAX_ADJUST, TEMPO_MAX,
 } from '../../src/audio/sync';
 
@@ -106,20 +106,54 @@ describe('transition planning', () => {
   };
 
   it('starts on the OUTRO downbeat; the incoming bars coincide with the outgoing ones', () => {
-    const p = planTransition(base)!;
+    // OUTRO at bar 87 leaves 22 bars: room for the full 16.
+    const p = planTransition({ ...base, from: { ...base.from, outroMs: A.downbeats_ms[87] } })!;
     expect(p.startReason).toBe('outro');
-    expect(p.fromStartMs).toBe(A.downbeats_ms[95]);
+    expect(p.fromStartMs).toBe(A.downbeats_ms[87]);
     expect(p.toRate).toBeCloseTo(124 / 128, 12);
-    expect(p.startCtx).toBeCloseTo(ctxAtPos(anchorA, A.downbeats_ms[95] / 1000), 12);
+    expect(p.startCtx).toBeCloseTo(ctxAtPos(anchorA, A.downbeats_ms[87] / 1000), 12);
     // Every incoming bar line lands on an outgoing bar line during the blend.
     for (let k = 0; k <= p.bars; k++) {
       const tIn = p.startCtx + ((B.downbeats_ms[k] - p.toOffsetMs) / 1000) / p.toRate;
-      const tOut = ctxAtPos(anchorA, A.downbeats_ms[95 + k] / 1000);
+      const tOut = ctxAtPos(anchorA, A.downbeats_ms[87 + k] / 1000);
       expect(Math.abs(tIn - tOut)).toBeLessThan(1e-9);
     }
-    expect(p.bars).toBe(12);                                 // only 12 full bars left after bar 95, shortened
-    expect(p.swapCtx).toBeCloseTo(p.startCtx + 6 * p.barSec, 9);
-    expect(p.endCtx).toBeCloseTo(p.startCtx + 12 * p.barSec, 9);
+    expect(p.bars).toBe(16);
+    expect(p.dropAligned).toBe(false);                        // no BEAT cue: bass swap half way
+    expect(p.swapCtx).toBeCloseTo(p.startCtx + 8 * p.barSec, 9);
+    expect(p.endCtx).toBeCloseTo(p.startCtx + 16 * p.barSec, 9);
+  });
+
+  it('a short tail after OUTRO moves the mix-out back by a phrase instead of shortening the blend', () => {
+    const p = planTransition(base)!;                          // OUTRO at bar 95: only 12 full bars left
+    expect(p.fromStartMs).toBe(A.downbeats_ms[87]);
+    expect(p.bars).toBe(16);
+  });
+
+  it('drop-aligned: the incoming BEAT cue lands as the blend ends; bass swap on the drop', () => {
+    const p = planTransition({ ...base, from: { ...base.from, outroMs: A.downbeats_ms[87] }, to: { ...base.to, beatMs: B.downbeats_ms[40] } })!;
+    expect(p.dropAligned).toBe(true);
+    expect(p.bars).toBe(16);
+    expect(p.toOffsetMs).toBe(B.downbeats_ms[24]);            // 16 bars before BEAT
+    const beatAt = p.startCtx + ((B.downbeats_ms[40] - p.toOffsetMs) / 1000) / p.toRate;
+    expect(beatAt).toBeCloseTo(p.endCtx, 9);
+    expect(p.swapCtx).toBeCloseTo(p.endCtx - p.beatSec, 9);
+    // a 10-bar intro: the blend is 8 bars, the drop still lands at the end
+    const q = planTransition({ ...base, from: { ...base.from, outroMs: A.downbeats_ms[87] }, to: { ...base.to, beatMs: B.downbeats_ms[10] } })!;
+    expect(q.bars).toBe(8);
+    expect(q.toOffsetMs).toBe(B.downbeats_ms[2]);
+    // a 6-bar intro cannot carry it: enter at INTRO, swap half way
+    const r = planTransition({ ...base, from: { ...base.from, outroMs: A.downbeats_ms[87] }, to: { ...base.to, beatMs: B.downbeats_ms[6] } })!;
+    expect(r.dropAligned).toBe(false);
+    expect(r.toOffsetMs).toBe(B.downbeats_ms[0]);
+  });
+
+  it('blend gains: incoming up over the first 3/4, outgoing whole until its fade start', () => {
+    expect(blendGains(0, 0.25)).toEqual({ in: 0, out: 1 });
+    expect(blendGains(0.75, 0.25).in).toBeCloseTo(1, 12);
+    expect(blendGains(1, 0.25).out).toBeCloseTo(0, 12);
+    expect(blendGains(0.9, 0.9375).out).toBe(1);             // drop-aligned: whole until the last bar
+    expect(blendGains(0.96875, 0.9375).out).toBeCloseTo(Math.SQRT1_2, 9);
   });
 
   it('OUTRO already passed: starts on the next 8-bar phrase', () => {

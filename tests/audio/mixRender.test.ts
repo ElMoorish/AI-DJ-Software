@@ -84,6 +84,26 @@ describe('mix plan', () => {
         expect(short.tracks[0].transitionBars).toBe(4);
     });
 
+    it('the transition out is over before the track fades out', () => {
+        const bar = 240_000 / 125;
+        // OUTRO at bar 140 leaves 15 bars of file, but the audio fades from bar 146 on.
+        const plan = planMix([track({ mix_out_ms: 500 + 140 * bar, duration_ms: 500 + 155 * bar, audible_end_ms: 500 + 146 * bar }), track({})]);
+        const a = plan.tracks[0];
+        expect(a.srcEndMs).toBeLessThanOrEqual(500 + 146 * bar + 1e-6);
+        expect(a.transitionBars).toBe(16);                       // moved back by phrases to fit
+        expect(a.srcMixOutMs).toBeCloseTo(500 + 124 * bar, 6);
+    });
+
+    it('an OUTRO after the usable end is clamped to a bar line, keeping later tracks on the grid', () => {
+        const bar = 240_000 / 125;
+        const plan = planMix([track({ mix_out_ms: 500 + 150 * bar, duration_ms: 500 + 160 * bar, audible_end_ms: 500 + 145.6 * bar }), track({}), track({})]);
+        const a = plan.tracks[0];
+        expect(((a.srcMixOutMs - 500) / bar) % 1).toBeCloseTo(0, 9);
+        expect(a.srcMixOutMs).toBeLessThanOrEqual(500 + 145.6 * bar);
+        const beat = plan.barMs / 4;
+        for (const t of plan.tracks) expect(((t.startMs / beat) % 1 + 1) % 1).toBeCloseTo(0, 6);   // every start on the master grid
+    });
+
     it('tempos too far apart get a short blend', () => {
         const far = planMix([track({ bpm: 125 }), track({ bpm: 125 }), track({ bpm: 100 })]);
         expect(far.tracks[2].tempoMatched).toBe(false);

@@ -221,7 +221,8 @@ export interface TransitionInput {
   /** Earliest context time anything may be scheduled at. */
   earliestCtx: number;
   from: { anchor: TransportAnchor; grid: BeatGrid; durationMs: number; outroMs: number | null };
-  to: { grid: BeatGrid; durationMs: number; introMs: number | null };
+  /** `beatMs`: the BEAT cue (where the full beat comes in) — the drop lands as the blend ends. */
+  to: { grid: BeatGrid; durationMs: number; introMs: number | null; beatMs?: number | null };
   /** Requested length of the blend, in bars. */
   bars: number;
   /** Phrase length the mix should start on (bars), when not starting at OUTRO. */
@@ -246,7 +247,16 @@ export interface TransitionPlan {
   beatSec: number;
   /** Why the start point was chosen. */
   startReason: 'outro' | 'phrase' | 'next-bar';
+  /**
+   * The incoming BEAT cue lands exactly at endCtx: the outgoing track stays whole until its
+   * last bar and the bass is handed over on that drop (swapCtx = one beat before endCtx).
+   */
+  dropAligned: boolean;
 }
+
+/** Shortest blend that keeps phrase structure, and the phrase the mix-out moves by. */
+export const MIN_BLEND_BARS = 4;
+export const PHRASE_MOVE_BARS = 8;
 
 /**
  * Plans a phrase-aligned, tempo-matched blend:
@@ -262,6 +272,7 @@ export function planTransition(inp: TransitionInput): TransitionPlan | null {
   if (!tempo) return null;
 
   const barMsFrom = (4 * 60000) / from.grid.bpm;                  // track time
+  const barMsTo = (4 * 60000) / to.grid.bpm;
   const barSec = barMsFrom / 1000 / from.anchor.rate;             // real time
   const beatSec = barSec / 4;
   const nowMs = posAtCtx(from.anchor, inp.earliestCtx) * 1000;
@@ -272,12 +283,26 @@ export function planTransition(inp: TransitionInput): TransitionPlan | null {
   const barAt = (ms: number) => fractionalIndex(from.grid.downbeats_ms, ms);
   const ceilBar = (ms: number) => Math.ceil(barAt(ms) - 1e-6);
 
+  // Incoming: how much intro there is before its BEAT cue. With 8+ bars the overlap is the
+  // intro's last `bars` bars, so the full beat (the drop) lands as the outgoing track leaves.
+  const beatIdx = to.beatMs != null && to.beatMs > 0
+    ? Math.round(fractionalIndex(to.grid.downbeats_ms, snapToDownbeat(to.grid, to.beatMs))) : null;
+  const firstToDb = to.grid.downbeats_ms.find(t => t >= 0) ?? 0;
+  const introBars = beatIdx != null
+    ? Math.floor((timeAtIndex(to.grid.downbeats_ms, beatIdx) - firstToDb) / barMsTo + 1e-6) : 0;
+  let want = inp.bars;
+  if (introBars >= 2 * MIN_BLEND_BARS) want = Math.min(want, introBars - (introBars % 4));
+
   let startMs: number;
   let reason: TransitionPlan['startReason'];
   const outro = from.outroMs !== null ? snapToDownbeat(from.grid, from.outroMs) : null;
   if (outro !== null && outro > nowMs + 1) {
     startMs = outro;
     reason = 'outro';
+    // Too little track after OUTRO for the blend: start it earlier, by whole phrases, while still ahead.
+    while ((from.durationMs - startMs) / barMsFrom < want && startMs - PHRASE_MOVE_BARS * barMsFrom > nowMs + 1) {
+      startMs -= PHRASE_MOVE_BARS * barMsFrom;
+    }
   } else {
     const phrase = inp.phraseBars ?? 8;
     let b = ceilBar(nowMs);
@@ -293,26 +318,50 @@ export function planTransition(inp: TransitionInput): TransitionPlan | null {
   }
 
   const roomBars = Math.floor((from.durationMs - startMs) / barMsFrom);
-  let bars = Math.min(inp.bars, roomBars);
+  let bars = Math.min(want, roomBars);
   if (bars >= 8) bars = bars - (bars % 4);                        // keep phrase-sized blends
   if (bars < 2) return null;
 
-  // Cue positions may come from an older, unregularised grid: land on this grid's downbeat.
-  const introMs = Math.max(0, to.introMs !== null ? snapToDownbeat(to.grid, to.introMs) : (to.grid.downbeats_ms.find(t => t >= 0) ?? 0));
+  // Entry: BEAT cue minus the blend (drop-aligned) when the intro carries it; else INTRO.
+  let toOffsetMs: number;
+  let dropAligned = false;
+  if (beatIdx != null && introBars >= 2 * MIN_BLEND_BARS && bars >= MIN_BLEND_BARS && beatIdx - bars >= 0
+      && timeAtIndex(to.grid.downbeats_ms, beatIdx - bars) >= 0) {
+    toOffsetMs = timeAtIndex(to.grid.downbeats_ms, beatIdx - bars);
+    dropAligned = true;
+  } else {
+    // Cue positions may come from an older, unregularised grid: land on this grid's downbeat.
+    toOffsetMs = Math.max(0, to.introMs !== null ? snapToDownbeat(to.grid, to.introMs) : firstToDb);
+  }
   const startCtx = ctxAtPos(from.anchor, startMs / 1000);
+  const endCtx = startCtx + bars * barSec;
   const half = Math.max(1, Math.round(bars / 2));
   return {
     startCtx,
-    swapCtx: startCtx + half * barSec,
-    endCtx: startCtx + bars * barSec,
+    swapCtx: dropAligned ? endCtx - beatSec : startCtx + half * barSec,
+    endCtx,
     fromStartMs: startMs,
-    toOffsetMs: introMs,
+    toOffsetMs,
     toRate: tempo.rate,
     tempoRatio: tempo.ratio,
     bars,
     barSec,
     beatSec,
     startReason: reason,
+    dropAligned,
+  };
+}
+
+/**
+ * Channel gains over a blend (u = 0…1), the renderer's shape (mixDsp.transitionGains):
+ * incoming rises over the first ¾; outgoing stays whole until `aFadeStart` (its last bar
+ * when drop-aligned, else ¼ in) and fades out by the end. The bass hand-over is separate.
+ */
+export function blendGains(u: number, aFadeStart: number): { out: number; in: number } {
+  const c = (x: number) => (x < 0 ? 0 : x > 1 ? 1 : x);
+  return {
+    in: Math.sin(c(u / 0.75) * Math.PI / 2),
+    out: Math.cos(c((u - aFadeStart) / (1 - aFadeStart)) * Math.PI / 2),
   };
 }
 
