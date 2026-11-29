@@ -9,6 +9,7 @@
  */
 import { decodeRegion } from './render';
 import { LowPassLR4 } from './mixDsp';
+import { BASS_IN_RULE, bassInBar } from '../../src/audio/cues';
 
 export interface Mixability {
   gaps: number;
@@ -17,11 +18,13 @@ export interface Mixability {
   bassRatio: number;
   /** End of the audio for mixing (ms): the last 0.5 s within 6 dB of the body; the file's fade-out comes after. */
   audibleEndMs?: number;
+  /** Where the kick and bass are fully in (ms, a downbeat); -1 if never; undefined if not measured (no grid). */
+  bassInMs?: number;
 }
 
 const SR = 11025;
 
-export function measureMixability(x: Float32Array, sr: number): Mixability {
+export function measureMixability(x: Float32Array, sr: number, downbeatsMs: readonly number[] = []): Mixability {
   const n = x.length / 2;
   const mono = new Float32Array(n);
   for (let i = 0; i < n; i++) mono[i] = 0.5 * (x[2 * i] + x[2 * i + 1]);
@@ -55,6 +58,20 @@ export function measureMixability(x: Float32Array, sr: number): Mixability {
     for (let j = i; j < e; j++) s2 += mono[j] * mono[j];
     blocks.push(10 * Math.log10(s2 / Math.max(1, e - i) + 1e-12));
   }
+  // Kick + bass in: low band level per bar of the track's own grid.
+  let bassInMs: number | undefined;
+  const db = downbeatsMs.filter(d => d >= 0 && d < (n / sr) * 1000);
+  if (db.length >= 8) {
+    const edges = [...db.map(d => Math.round((d / 1000) * sr)), n];
+    const barDb: number[] = [];
+    for (let k = 0; k + 1 < edges.length; k++) {
+      let s3 = 0;
+      for (let i = edges[k]; i < edges[k + 1]; i++) { const lm = 0.5 * (lowSt[2 * i] + lowSt[2 * i + 1]); s3 += lm * lm; }
+      barDb.push(10 * Math.log10(s3 / Math.max(1, edges[k + 1] - edges[k]) + 1e-12));
+    }
+    const k = bassInBar(barDb.slice(0, db.length));
+    bassInMs = k < 0 ? -1 : db[k];
+  }
   const sorted = [...dbPerSecond].sort((p, q) => p - q);
   const body = sorted[Math.floor(sorted.length * 0.6)] ?? -100;          // loudness of the body
   const quiet = dbPerSecond.filter(d => d < body - 20).length;
@@ -69,12 +86,13 @@ export function measureMixability(x: Float32Array, sr: number): Mixability {
       while (last > 0 && blocks[last] < bodyDb - 6) last--;
       return Math.min((n / sr) * 1000, (last + 1) * 500);
     })(),
+    bassInMs,
   };
 }
 
-export async function assessMixability(filePath: string, durationMs: number): Promise<Mixability> {
+export async function assessMixability(filePath: string, durationMs: number, downbeatsMs: readonly number[] = []): Promise<Mixability> {
   const x = await decodeRegion(filePath, 0, durationMs, 1, SR);
-  return measureMixability(x, SR);
+  return measureMixability(x, SR, downbeatsMs);
 }
 
 /**
@@ -94,22 +112,33 @@ interface Db {
 }
 
 export async function saveMixability(db: Db, trackId: string, m: Mixability): Promise<void> {
-  await db.run(`INSERT OR REPLACE INTO track_mixability (track_id, gaps, silence_ratio, quiet_ratio, bass_ratio, audible_end_ms, measured_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)`, [trackId, m.gaps, m.silenceRatio, m.quietRatio, m.bassRatio, m.audibleEndMs ?? null, new Date().toISOString()]);
+  await db.run(`INSERT OR REPLACE INTO track_mixability (track_id, gaps, silence_ratio, quiet_ratio, bass_ratio, audible_end_ms, bass_in_ms, bass_in_rule, measured_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [trackId, m.gaps, m.silenceRatio, m.quietRatio, m.bassRatio, m.audibleEndMs ?? null, m.bassInMs ?? null, BASS_IN_RULE, new Date().toISOString()]);
 }
 
-/** Measure every track that has a beat grid but no mixability yet (background, one at a time). */
-export async function backfillMixability(db: Db, onEach?: (done: number, total: number) => void): Promise<number> {
-  const rows = await db.all<{ track_id: string; file_path: string; duration_ms: number }>(`
-    SELECT t.track_id, t.file_path, COALESCE(s.duration_ms, t.duration_ms) AS duration_ms
+/**
+ * Measure every track that has a beat grid but no (complete) mixability yet, in the background,
+ * one at a time. `onMeasured` runs after each (e.g. to place the BEAT cue on the bass-in bar).
+ */
+export async function backfillMixability(db: Db, onMeasured?: (trackId: string, m: Mixability) => Promise<void>): Promise<number> {
+  const rows = await db.all<{ track_id: string; file_path: string; duration_ms: number; downbeats_json: string }>(`
+    SELECT t.track_id, t.file_path, COALESCE(s.duration_ms, t.duration_ms) AS duration_ms, s.downbeats_json
     FROM tracks t JOIN track_structure s ON s.track_id = t.track_id
     LEFT JOIN track_mixability m ON m.track_id = t.track_id
-    WHERE m.track_id IS NULL OR m.audible_end_ms IS NULL`);
+    WHERE m.track_id IS NULL OR m.audible_end_ms IS NULL OR m.bass_in_ms IS NULL
+       OR m.bass_in_rule IS NULL OR m.bass_in_rule < ?`, [BASS_IN_RULE]);
   let done = 0;
   for (const r of rows) {
-    try { await saveMixability(db, r.track_id, await assessMixability(r.file_path, r.duration_ms)); }
-    catch (e) { console.warn(`[Mixability] ${r.file_path}:`, (e as Error).message); }
-    onEach?.(++done, rows.length);
+    try {
+      let downbeats: number[] = [];
+      try { downbeats = JSON.parse(r.downbeats_json || '[]'); } catch { /* no grid */ }
+      const m = await assessMixability(r.file_path, r.duration_ms, downbeats);
+      // Too few bars to measure: record "never" so the track is not measured again on every start.
+      if (m.bassInMs === undefined) m.bassInMs = -1;
+      await saveMixability(db, r.track_id, m);
+      await onMeasured?.(r.track_id, m);
+      done++;
+    } catch (e) { console.warn(`[Mixability] ${r.file_path}:`, (e as Error).message); }
   }
   return done;
 }

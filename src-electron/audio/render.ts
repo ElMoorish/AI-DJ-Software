@@ -13,6 +13,7 @@
  */
 import { spawn } from 'child_process';
 import * as os from 'os';
+import { ffmpegPath, ffmpegStatus } from './ffmpeg';
 import { planMix, MixPlan, MixTrackInput, PlannedTrack, END_FADE_MS } from './mixPlan';
 import { activeRms, CROSSOVER_HZ, kickEnvelope, loudnessGain, LowPassLR4, refineKickGrid, transitionGains } from './mixDsp';
 
@@ -75,7 +76,7 @@ export function decodeRegion(file: string, startMs: number, endMs: number, rate:
     const args = ['-v', 'error', '-ss', from.toFixed(4), '-t', len.toFixed(4), '-i', file,
         '-af', filters.join(','), '-ac', '2', '-ar', String(sr), '-f', 'f32le', 'pipe:1'];
     return new Promise((resolve, reject) => {
-        const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+        const proc = spawn(ffmpegPath(), args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
         lowPriority(proc.pid);
         const chunks: Buffer[] = [];
         let err = '';
@@ -98,7 +99,7 @@ function startEncoder(output: string, format: RenderFormat, quality: RenderQuali
         // Brick-wall safety only (tracks are loudness-matched): −1.5 dB, so MP3 decoding stays under 0 dBTP.
         '-af', `aresample=${sr * 4},alimiter=limit=0.84:attack=5:release=60:level=0,aresample=${sr}`,   // 4× oversampled ≈ true peak
         ...QUALITY_SETTINGS[format][quality], output];
-    const proc = spawn('ffmpeg', args, { stdio: ['pipe', 'ignore', 'pipe'] });
+    const proc = spawn(ffmpegPath(), args, { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
     lowPriority(proc.pid);
     let err = '';
     proc.stderr!.on('data', (d: Buffer) => { err += d.toString(); });
@@ -203,6 +204,10 @@ export function mixTransition(a: Deck, b: Deck, sr: number) {
 export async function renderMix(opts: RenderOptions): Promise<RenderReport> {
     const { output_path, format, quality, sample_rate: sr = 44100, onProgress, onError, lockGrids = true } = opts;
     if (!opts.tracks.length) throw new Error('No tracks to render');
+    // Fail before any work when this FFmpeg cannot do the job (instead of a skipped stretch or a broken file).
+    const ff = await ffmpegStatus();
+    if (!ff.found || !ff.rubberband) throw new Error(ff.problems.join(' '));
+    if (format === 'mp3' && !ff.mp3) throw new Error(ff.problems.find(p => p.includes('MP3')) ?? 'No MP3 encoder in this FFmpeg.');
     let enc: ReturnType<typeof startEncoder> | null = null;
     try {
         // 1. Beat-grid lock (≈ 20 % of the work).

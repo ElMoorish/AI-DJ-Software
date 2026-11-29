@@ -14,6 +14,9 @@ files:
   - "!node_modules/.cache/**"
 
 extraResources:
+  # FFmpeg with Rubber Band + LAME (node scripts/fetch-ffmpeg.mjs); resolved by src-electron/audio/ffmpeg.ts.
+  - from: vendor/ffmpeg/${platform}-${arch}/
+    to: ffmpeg/
   - from: ml-sidecar/
     to: ml-sidecar/
     filter:

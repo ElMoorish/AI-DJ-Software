@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { buildFacetQueries, buildTrackQuery, buildWhere, sortCamelot } from '../../src-electron/database/libraryQuery';
 import {
-  alignToHotCues, buildCueSheet, clampTransitionMs, exportRekordboxXml, rekordboxLocation, renderTimeline,
+  alignToHotCues, buildCueSheet, clampTransitionMs, exportRekordboxXml, rekordboxLocation, rekordboxTonality, renderTimeline,
 } from '../../src-electron/playlist/exporter';
 
 describe('library query builder', () => {
@@ -58,6 +58,14 @@ describe('Rekordbox XML', () => {
     const marks = [...xml.matchAll(/<POSITION_MARK Name="([^"]+)" Type="0" Start="([\d.]+)" Num="(\d)" Red="(\d+)" Green="(\d+)" Blue="(\d+)" \/>/g)];
     expect(marks.map(m => [m[1], m[2], m[3]])).toEqual([['INTRO', '0.990', '0'], ['BREAK', '124.871', '5']]);
     expect(marks[1].slice(4)).toEqual(['168', '85', '247']);
+  });
+
+  it('key as a Rekordbox key name, 1-based TrackIDs referenced by the playlist', () => {
+    expect(xml).toContain('Tonality="Gm"');                       // 6A
+    expect(xml).toContain('TrackID="1"');
+    expect(xml).toContain('<TRACK Key="1" />');
+    expect(rekordboxTonality('8b')).toBe('C');
+    expect(rekordboxTonality('13A')).toBeUndefined();
   });
 
   it('escapes XML and keeps attributes Rekordbox expects', () => {

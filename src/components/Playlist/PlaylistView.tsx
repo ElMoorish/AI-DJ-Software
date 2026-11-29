@@ -75,9 +75,8 @@ const ENERGY_ARCS: { value: EnergyArc; label: string; description: string; emoji
 ];
 
 const EXPORT_FORMATS = [
-  { id: 'm3u', label: 'M3U', title: 'Universal playlist format' },
-  { id: 'rekordbox_xml', label: 'RB', title: 'Rekordbox XML for Pioneer CDJs' },
-  { id: 'serato_xml', label: 'SR', title: 'Serato library XML' },
+  { id: 'm3u', label: 'M3U', title: 'Playlist file for Serato, Traktor, VLC… (Serato: drag it into the crates panel; hot cues come from Write Tags)' },
+  { id: 'rekordbox_xml', label: 'RB', title: 'Rekordbox XML with beat grid and hot cues (File → Import → rekordbox xml)' },
   { id: 'csv', label: 'CSV', title: 'Spreadsheet / CSV export' },
 ] as const;
 

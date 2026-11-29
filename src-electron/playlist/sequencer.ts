@@ -317,7 +317,7 @@ export class PlaylistSequencer {
       const duration = r.grid_duration_ms || r.duration_ms;
       return {
         id: r.track_id, title: r.title, bpm: r.grid_bpm, key: r.key_camelot ?? null, energy: r.energy ?? null,
-        durationMs: duration, mixInMs: r.cue_intro ?? 0, mixOutMs: r.cue_outro ?? duration * 0.8,
+        durationMs: duration, mixInMs: r.cue_intro ?? 0, mixOutMs: r.cue_outro ?? duration * 0.8, beatMs: r.cue_beat ?? null,
         grid, embedding: parse<number[] | null>(r.embedding_json, null),
         mix: r.mix_gaps == null ? null : { gaps: r.mix_gaps, silenceRatio: r.mix_silence, quietRatio: r.mix_quiet, bassRatio: r.mix_bass },
       };

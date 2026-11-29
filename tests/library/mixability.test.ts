@@ -40,3 +40,15 @@ describe('mixability', () => {
     expect(isMixable(null)).toBe(true);
   });
 });
+
+describe('bass-in bar', () => {
+  it('found on the track grid where the kick starts', () => {
+    // 8 s of tone only, then the kick: 2 s bars → bar 4 (8 s).
+    const x = signal(40);
+    for (let i = 0; i < 8 * SR; i++) { const v = 0.2 * Math.sin(2 * Math.PI * 1000 * i / SR); x[2 * i] = v; x[2 * i + 1] = v; }
+    const downbeats = Array.from({ length: 20 }, (_, k) => k * 2000);
+    expect(measureMixability(x, SR, downbeats).bassInMs).toBe(8000);
+    expect(measureMixability(signal(40), SR, downbeats).bassInMs).toBe(0);
+    expect(measureMixability(x, SR).bassInMs).toBeUndefined();      // no grid: not measured
+  });
+});

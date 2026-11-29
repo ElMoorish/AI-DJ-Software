@@ -72,6 +72,8 @@ export const DEFAULT_TRANSITION_BARS = 16;
 export const MAX_TRANSITION_BARS = 32;
 /** A track plays at least this many bars on its own between its two transitions. */
 export const MIN_SOLO_BARS = 8;
+/** The blend only ends on OUTRO (instead of starting there) when the track still plays this long after its own drop. */
+export const DROP_SWAP_MIN_BARS = 32;
 /** Mix-out points move in phrases of this many bars. */
 export const PHRASE_BARS = 8;
 /** Final fade at the end of the last track. */
@@ -179,6 +181,13 @@ export function planMix(inputs: MixTrackInput[]): MixPlan {
                 if (beatIn != null && introBars >= MIN_TRANSITION_BARS * 2) {
                     startOverride = beatIn - bars * next.barSrc;
                     dropAligned = bars >= MIN_TRANSITION_BARS;
+                }
+                // Drop-aligned: the blend ends on the OUTRO downbeat instead of starting there.
+                // The outgoing track's last full phrase carries the incoming intro, and the drop
+                // lands where the outgoing would wind down (not quiet outro over quiet intro).
+                if (dropAligned) {
+                    const earlier = srcMixOut - bars * barSrc;
+                    if (earlier >= srcStart + prevTransitionMs * rate + DROP_SWAP_MIN_BARS * barSrc) srcMixOut = earlier;
                 }
             } else {
                 // Tempos too far apart to beat-match: a short blend instead.

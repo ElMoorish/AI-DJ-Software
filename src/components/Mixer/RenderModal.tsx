@@ -44,6 +44,13 @@ const RenderModal: React.FC<Props> = ({ playlistId, onClose }) => {
     const [currentTrack, setCurrentTrack] = useState('');
     const [error, setError] = useState('');
     const [done, setDone] = useState<{ filePath: string; tracks: number } | null>(null);
+    const [ffmpeg, setFfmpeg] = useState<{ canRender: boolean; mp3: boolean; problems: string[]; path: string } | null>(null);
+
+    // Rendering runs on FFmpeg with Rubber Band: say so before the user starts, not after it fails.
+    useEffect(() => {
+        ipc.invoke('system:ffmpeg-status').then(setFfmpeg).catch(() => setFfmpeg(null));
+    }, []);
+    const blocked = !!ffmpeg && (!ffmpeg.canRender || (format === 'mp3' && !ffmpeg.mp3));
 
     // Listen for render progress events from main process
     useEffect(() => {
@@ -179,6 +186,13 @@ const RenderModal: React.FC<Props> = ({ playlistId, onClose }) => {
                             </div>
                         )}
 
+                        {blocked && !error && (
+                            <div id="render-ffmpeg-warning" className="mb-4 px-4 py-3 bg-amber-500/10 border border-amber-500/30 rounded-xl text-xs text-amber-300 space-y-1">
+                                {ffmpeg!.problems.map(p => <div key={p}>{p}</div>)}
+                                <div className="text-amber-300/70">Install a full FFmpeg build (with Rubber Band and LAME), or set AIDJ_FFMPEG to one.</div>
+                            </div>
+                        )}
+
                         {error && (
                             <div className="mb-4 px-4 py-3 bg-red-500/10 border border-red-500/30 rounded-xl text-sm text-red-400">
                                 ⚠️ {error}
@@ -188,7 +202,7 @@ const RenderModal: React.FC<Props> = ({ playlistId, onClose }) => {
                         <button
                             id="render-start-btn"
                             onClick={handleRender}
-                            disabled={rendering}
+                            disabled={rendering || blocked}
                             className="w-full py-3 rounded-xl font-bold text-sm transition disabled:opacity-50"
                             style={{ background: rendering ? 'rgba(108,99,255,0.3)' : '#6C63FF' }}
                         >

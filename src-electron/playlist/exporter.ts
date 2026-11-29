@@ -81,15 +81,29 @@ function rgb(hex: string): [number, number, number] {
     return [(v >> 16) & 255, (v >> 8) & 255, v & 255];
 }
 
+/** Camelot → the key names Rekordbox shows and parses in Tonality (it does not read Camelot codes). */
+const CAMELOT_TO_KEY: Record<string, string> = {
+    '1A': 'Abm', '2A': 'Ebm', '3A': 'Bbm', '4A': 'Fm', '5A': 'Cm', '6A': 'Gm',
+    '7A': 'Dm', '8A': 'Am', '9A': 'Em', '10A': 'Bm', '11A': 'F#m', '12A': 'Dbm',
+    '1B': 'B', '2B': 'F#', '3B': 'Db', '4B': 'Ab', '5B': 'Eb', '6B': 'Bb',
+    '7B': 'F', '8B': 'C', '9B': 'G', '10B': 'D', '11B': 'A', '12B': 'E',
+};
+export function rekordboxTonality(camelot?: string): string | undefined {
+    if (!camelot) return undefined;
+    return CAMELOT_TO_KEY[camelot.trim().toUpperCase()];
+}
+
 /**
  * Export playlist as Rekordbox XML (Pioneer "rekordbox xml" import).
  * Tracks carry a TEMPO anchor (first downbeat, BPM, 4/4) and their hot cues as
  * POSITION_MARK Type="0" Num="0..7" with the pad colours.
  */
 export function exportRekordboxXml(playlist: ExportPlaylist): string {
-    const tracks = playlist.tracks.map(t => {
+    // TrackID: 1-based and unique (playlist positions can start at 0).
+    const tracks = playlist.tracks.map((t, i) => {
+        const tonality = rekordboxTonality(t.key_camelot);
         const attrs = [
-            `TrackID="${t.position}"`,
+            `TrackID="${i + 1}"`,
             `Name="${xmlAttr(t.title)}"`,
             `Artist="${xmlAttr(t.artist)}"`,
             t.album ? `Album="${xmlAttr(t.album)}"` : '',
@@ -99,7 +113,7 @@ export function exportRekordboxXml(playlist: ExportPlaylist): string {
             t.sample_rate ? `SampleRate="${t.sample_rate}"` : '',
             t.bitrate ? `BitRate="${Math.round(t.bitrate > 10000 ? t.bitrate / 1000 : t.bitrate)}"` : '',
             t.bpm ? `AverageBpm="${t.bpm.toFixed(2)}"` : '',
-            t.key_camelot ? `Tonality="${xmlAttr(t.key_camelot)}"` : '',
+            tonality ? `Tonality="${tonality}"` : '',
             `Location="${xmlAttr(rekordboxLocation(t.file_path))}"`,
         ].filter(Boolean).join(' ');
         const inner: string[] = [];
@@ -113,7 +127,7 @@ export function exportRekordboxXml(playlist: ExportPlaylist): string {
         }
         return inner.length ? `    <TRACK ${attrs}>\n${inner.join('\n')}\n    </TRACK>` : `    <TRACK ${attrs} />`;
     }).join('\n');
-    const entries = playlist.tracks.map(t => `        <TRACK Key="${t.position}" />`).join('\n');
+    const entries = playlist.tracks.map((_t, i) => `        <TRACK Key="${i + 1}" />`).join('\n');
     return `<?xml version="1.0" encoding="UTF-8"?>
 <DJ_PLAYLISTS Version="1.0.0">
   <PRODUCT Name="AI DJ" Version="1.0.0" Company="AI DJ" />
@@ -206,32 +220,6 @@ export function alignToHotCues(
     // Cues that leave less than 16 s of solo play are not a sensible mix-out: keep the sequencer's.
     if (!(cueOut - td - cueIn >= MIN_SOLO_MS)) cueOut = pt.cue_out_ms;
     return { cue_in_ms: cueIn, cue_out_ms: cueOut };
-}
-
-/**
- * Export playlist as Serato Library XML.
- * Compatible with Serato DJ Pro "Import from Serato" workflow.
- */
-export function exportSeratoXml(playlist: ExportPlaylist): string {
-    const escapeAttr = (s: string) =>
-        s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-
-    const entries = playlist.tracks.map(t => {
-        const duration = `${Math.floor((t.duration_ms ?? 0) / 60000)}:${String(Math.floor(((t.duration_ms ?? 0) % 60000) / 1000)).padStart(2, '0')}`;
-        const bpmAttr = t.bpm ? ` bpm="${t.bpm.toFixed(2)}"` : '';
-        const keyAttr = t.key_camelot ? ` key="${t.key_camelot}"` : '';
-        return `    <entry title="${escapeAttr(t.title)}" artist="${escapeAttr(t.artist)}" duration="${duration}"${bpmAttr}${keyAttr}>
-      <location>${escapeAttr(t.file_path)}</location>
-    </entry>`;
-    }).join('\n');
-
-    return `<?xml version="1.0" encoding="UTF-8"?>
-<serato_playlists>
-  <name>${playlist.name.replace(/&/g, '&amp;')}</name>
-  <playlist_entries>
-${entries}
-  </playlist_entries>
-</serato_playlists>`;
 }
 
 /**

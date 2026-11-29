@@ -12,17 +12,19 @@ import { Mixer } from './audio/mixer';
 import { DeviceManager } from './audio/devices';
 import { generateWaveform } from './audio/waveform';
 import { generateApiKey } from './security';
-import { exportM3U, exportRekordboxXml, exportSeratoXml, exportCsv, ExportCue, buildCueSheet, clampTransitionMs } from './playlist/exporter';
+import { exportM3U, exportRekordboxXml, exportCsv, ExportCue, buildCueSheet, clampTransitionMs } from './playlist/exporter';
 import { BatchItem, BatchKind, BatchRunner } from './database/batch';
 import { LibraryQuery } from './database/libraryQuery';
 import { renderMix, RenderFormat, RenderQuality, RenderTrack } from './audio/render';
 import { backfillFolderGenres } from './database/folderGenre';
 import { backfillMixability } from './audio/mixability';
 import { writeTags } from './database/tagger';
+import { ffmpegStatus } from './audio/ffmpeg';
 import { SmartFolderRepository, SmartFolderRule } from './database/smartfolders';
 import { enrichTrack } from './database/musicbrainz';
 import { HotCueRepository } from './database/hotcues';
 import { StructureAnalyzer } from './database/structureAnalysis';
+import { generateHotCues } from '../src/audio/cues';
 import * as fs from 'fs';
 import * as crypto from 'crypto';
 
@@ -118,7 +120,11 @@ async function initBackend() {
   } catch (e) { console.warn('[AI DJ] Folder genre backfill failed:', e); }
   try { await hotCues.syncGridTempos(); } catch (e) { console.warn('[AI DJ] Grid tempo sync failed:', e); }
   // Mixability (dropouts, bass) for tracks analysed before it existed: ~0.3 s each, in the background.
-  void backfillMixability(db as any).then(n => { if (n) console.log(`[AI DJ] Mixability measured for ${n} tracks.`); })
+  // Each measured track gets its AI cues placed again with the measured bass-in bar (user cues are kept).
+  void backfillMixability(db as any, async (trackId, m) => {
+    const s = await hotCues.getStructure(trackId);
+    if (s && s.sections?.length) await hotCues.saveAiCues(trackId, generateHotCues(s as any, { bassInMs: m.bassInMs }));
+  }).then(n => { if (n) console.log(`[AI DJ] Mixability measured for ${n} tracks.`); })
     .catch(e => console.warn('[AI DJ] Mixability backfill failed:', e));
   console.log('[AI DJ] All systems initialized.');
 
@@ -280,7 +286,7 @@ function registerIpcHandlers(win: BrowserWindow) {
 
   ipcMain.handle('playlist:export', async (
     _event,
-    { playlistId, format }: { playlistId: string; format: 'm3u' | 'rekordbox_xml' | 'serato_xml' | 'csv' }
+    { playlistId, format }: { playlistId: string; format: 'm3u' | 'rekordbox_xml' | 'csv' }
   ) => {
     const playlist = await sequencer.loadPlaylist(playlistId);
     if (!playlist) throw new Error('Playlist not found');
@@ -307,11 +313,11 @@ function registerIpcHandlers(win: BrowserWindow) {
     }));
 
     const exportData = { name: playlist.name, playlist_id: playlist.playlist_id, tracks: exportTracks };
+    if (!['m3u', 'rekordbox_xml', 'csv'].includes(format)) throw new Error(`Unknown export format: ${format}`);
 
     const EXT: Record<string, string> = {
       m3u: 'm3u',
       rekordbox_xml: 'xml',
-      serato_xml: 'xml',
       csv: 'csv',
     };
 
@@ -329,7 +335,6 @@ function registerIpcHandlers(win: BrowserWindow) {
     let content = '';
     if (format === 'm3u') content = exportM3U(exportData);
     else if (format === 'rekordbox_xml') content = exportRekordboxXml(exportData);
-    else if (format === 'serato_xml') content = exportSeratoXml(exportData);
     else if (format === 'csv') content = exportCsv(exportData);
 
     fs.writeFileSync(filePath, content, 'utf-8');
@@ -459,6 +464,9 @@ function registerIpcHandlers(win: BrowserWindow) {
 
     return { success: true, loaded: Math.min(2, playlist.tracks.length) };
   });
+
+  /** Which FFmpeg is used and whether it can render (Rubber Band, MP3); the UI warns when not. */
+  ipcMain.handle('system:ffmpeg-status', async (_event, refresh?: boolean) => ffmpegStatus(!!refresh));
 
   ipcMain.handle('mixer:render', async (
     _event,

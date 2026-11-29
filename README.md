@@ -78,7 +78,7 @@ Powered by 512-dim **CLAP embeddings**, allowing you to search your local librar
 ### Prerequisites
 *   Node.js 18+
 *   Python 3.11+
-*   FFmpeg installed and available in your system `PATH`
+*   FFmpeg with Rubber Band and LAME (e.g. a "full" build), on your `PATH`, in `vendor/ffmpeg/<platform>-<arch>/` (`npm run ffmpeg:vendor -- --from <ffmpeg>`), or set via `AIDJ_FFMPEG`. The Render dialog says what is missing. See `docs/LIBRARY_TAGS_EXPORT.md`.
 *   *(Optional but recommended)* NVIDIA GPU for CUDA-accelerated inference.
 
 ### Installation

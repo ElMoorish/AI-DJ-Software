@@ -257,6 +257,8 @@ export interface TransitionPlan {
 /** Shortest blend that keeps phrase structure, and the phrase the mix-out moves by. */
 export const MIN_BLEND_BARS = 4;
 export const PHRASE_MOVE_BARS = 8;
+/** The blend only ends on OUTRO when at least this many bars are still ahead before it starts (as the renderer). */
+export const DROP_SWAP_MIN_BARS = 32;
 
 /**
  * Plans a phrase-aligned, tempo-matched blend:
@@ -333,6 +335,9 @@ export function planTransition(inp: TransitionInput): TransitionPlan | null {
     // Cue positions may come from an older, unregularised grid: land on this grid's downbeat.
     toOffsetMs = Math.max(0, to.introMs !== null ? snapToDownbeat(to.grid, to.introMs) : firstToDb);
   }
+  // Drop-aligned from the OUTRO cue: the blend ends on OUTRO instead of starting there, so the
+  // outgoing track's last full phrase carries the incoming intro (as the offline renderer does).
+  if (dropAligned && reason === 'outro' && startMs - bars * barMsFrom >= nowMs + DROP_SWAP_MIN_BARS * barMsFrom) startMs -= bars * barMsFrom;
   const startCtx = ctxAtPos(from.anchor, startMs / 1000);
   const endCtx = startCtx + bars * barSec;
   const half = Math.max(1, Math.round(bars / 2));

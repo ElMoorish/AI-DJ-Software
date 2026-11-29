@@ -108,9 +108,14 @@ export class StructureAnalyzer {
       this.emit({ trackId, status: 'running', stage: 'saving', percent: 96 });
       const result = job.result;
       await this.cues.saveStructure(trackId, result);
-      await this.cues.saveAiCues(trackId, generateHotCues(result));
-      try { await saveMixability(this.db as any, trackId, await assessMixability(track.file_path, result.duration_ms)); }
-      catch (e) { console.warn('[Structure] mixability not measured:', (e as Error).message); }
+      // Mixability first: it measures where the kick and bass come in, which places the BEAT cue.
+      let bassInMs: number | undefined;
+      try {
+        const m = await assessMixability(track.file_path, result.duration_ms, result.downbeats_ms);
+        await saveMixability(this.db as any, trackId, { ...m, bassInMs: m.bassInMs ?? -1 });
+        bassInMs = m.bassInMs;
+      } catch (e) { console.warn('[Structure] mixability not measured:', (e as Error).message); }
+      await this.cues.saveAiCues(trackId, generateHotCues(result, { bassInMs }));
       // Beat This! tempo is more precise than the spectral estimate.
       if (result.bpm > 0 && result.backend?.beats === 'beat_this') {
         await this.db.run('UPDATE audio_features SET bpm = ?, bpm_confidence = ? WHERE track_id = ?', [result.bpm, 0.95, trackId]);

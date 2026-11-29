@@ -14,6 +14,7 @@
     "dist:all": "npm run build && electron-builder --win --linux --publish=never",
     "prebuild:sidecar": "python ml-sidecar/build_sidecar.py --check",
     "build:sidecar": "python ml-sidecar/build_sidecar.py",
+    "ffmpeg:vendor": "node scripts/fetch-ffmpeg.mjs",
     "test": "vitest",
     "lint": "eslint src --ext ts,tsx"
   },
@@ -30,6 +31,10 @@
       "package.json"
     ],
     "extraResources": [
+      {
+        "from": "vendor/ffmpeg/${platform}-${arch}",
+        "to": "ffmpeg"
+      },
       {
         "from": "ml-sidecar/dist/mlsidecar",
         "to": "mlsidecar",

@@ -56,6 +56,12 @@ describe('mix plan', () => {
         expect(a.dropAligned).toBe(true);
         expect(a.swapOffsetMs + plan.barMs / 4).toBeCloseTo(a.transitionMs, 6);
         expect(b.takeoverMs).toBeCloseTo(a.mixOutMs + a.transitionMs - plan.barMs / 4, 6);
+        // the blend ends on A's OUTRO downbeat (bar 125): A's last full phrase carries B's intro
+        expect(a.srcMixOutMs).toBeCloseTo(500 + 109 * bar, 6);
+        expect(a.srcEndMs).toBeCloseTo(240_500, 6);
+        // ...but not when that would leave the track under 32 bars after its own drop
+        const shortPlan = planMix([track({}), track({ mix_in_ms: 500, beat_in_ms: 500 + 40 * bar, mix_out_ms: 500 + 80 * bar }), track({ beat_in_ms: 500 + 40 * bar })]);
+        expect(shortPlan.tracks[1].srcMixOutMs).toBeCloseTo(500 + 80 * bar, 6);   // drop at 40, OUTRO at 80: starts on OUTRO
         // a 6-bar intro is too short to carry the overlap: enter at the mix-in instead
         const short = planMix([track({}), track({ mix_in_ms: 500, beat_in_ms: 500 + 6 * bar })]).tracks[1];
         expect(short.srcStartMs).toBeCloseTo(500, 6);

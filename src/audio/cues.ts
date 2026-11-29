@@ -134,12 +134,62 @@ export function barGrid(a: StructureAnalysis): number[] {
   return out;
 }
 
+/** A section at least this loud (share of the loudest) has the kick and bass in. */
+export const BEAT_IN_ENERGY = 0.6;
+/** Low band within this many dB of the track's body = the kick and bass are fully in. */
+export const BASS_IN_DROP_DB = 4;
+
+/** A dropout this long (bars) in the first half means the beat was a cold open, not the main beat. */
+export const BEAT_DROPOUT_BARS = 16;
+/** Version of the bass-in rule; stored measurements of an older version are measured again. */
+export const BASS_IN_RULE = 2;
+
+/**
+ * First bar where the kick and bass are fully in and stay in: its low-band level (dB, one value
+ * per bar) is within BASS_IN_DROP_DB of the body (70th percentile of bars) and stays there for
+ * 3 of the next 4 bars. When they then drop out for BEAT_DROPOUT_BARS or more, starting in the
+ * first half of the track (a cold open before a long breakdown), the search starts again after
+ * the dropout. Returns the bar index, or -1.
+ */
+export function bassInBar(barLowDb: readonly number[]): number {
+  if (barLowDb.length < 8) return -1;
+  const body = [...barLowDb].sort((x, y) => x - y)[Math.floor(barLowDb.length * 0.7)];
+  const ok = barLowDb.map(d => d >= body - BASS_IN_DROP_DB);
+  const half = ok.length / 2;
+  let from = 0;
+  for (; ;) {
+    let k = -1;
+    for (let j = from; j + 4 <= ok.length; j++) {
+      if (ok[j] && ok.slice(j, j + 4).filter(Boolean).length >= 3) { k = j; break; }
+    }
+    if (k < 0) return -1;
+    // Long dropout after it, starting in the first half? Then look again after the dropout.
+    let j = k, run = 0, runStart = -1;
+    for (; j < ok.length && j < half + BEAT_DROPOUT_BARS; j++) {
+      if (!ok[j]) { if (run++ === 0) runStart = j; } else run = 0;
+      if (run >= BEAT_DROPOUT_BARS && runStart < half) break;
+    }
+    if (run >= BEAT_DROPOUT_BARS && runStart < half) { from = runStart + run; continue; }
+    return k;
+  }
+}
+
+export interface CueOptions {
+  /**
+   * Where the kick and bass are fully in (ms, measured from the audio, see bassInBar);
+   * -1 when measured and never in; undefined when not measured (sections decide).
+   */
+  bassInMs?: number;
+}
+
 /**
  * Generates the 8 AI hot cues, each snapped to a downbeat.
  *
  * With detected structure (≥ 3 sections):
  *  - INTRO   first downbeat
- *  - BEAT    first section after the intro where the energy rises (the groove starts)
+ *  - BEAT    where the kick and bass are fully in: the measured bar (moved onto a section start
+ *            up to a bar away), else the first section that rises clearly and is at least
+ *            BEAT_IN_ENERGY of the loudest. None when the beat is in from the start.
  *  - CORO 1–3  up to three high-energy sections (chorus / drop), in time order
  *  - BREAK   quietest section after CORO 1, before the final section
  *  - RE-BEAT the section after BREAK, if it brings the energy back
@@ -148,7 +198,7 @@ export function barGrid(a: StructureAnalysis): number[] {
  * Without usable structure, cues fall on a 16-bar phrase grid (basis 'phrase-grid').
  * Labels that the track does not support stay empty rather than being invented.
  */
-export function generateHotCues(a: StructureAnalysis): HotCueSet {
+export function generateHotCues(a: StructureAnalysis, opts: CueOptions = {}): HotCueSet {
   const cues = emptyCueSet();
   const bars = barGrid(a);
   const snap = (ms: number) => snapToGrid(bars, ms);
@@ -162,7 +212,8 @@ export function generateHotCues(a: StructureAnalysis): HotCueSet {
     cues[slotOf(label)] = makeCue(label, pos, basis);
   };
 
-  const secs = trimSilentEdges([...a.sections].sort((x, y) => x.start_ms - y.start_ms));
+  const raw = [...a.sections].sort((x, y) => x.start_ms - y.start_ms);
+  const secs = trimSilentEdges(raw);
   put('INTRO', bars[0] ?? 0, secs.length >= 3 ? 'structure' : 'phrase-grid');
 
   if (secs.length < 3) {
@@ -177,9 +228,37 @@ export function generateHotCues(a: StructureAnalysis): HotCueSet {
   const intro = secs[0];
   const last = secs[secs.length - 1];
 
-  // BEAT: first later section whose energy clearly rises above the intro.
-  const beat = secs.slice(1).find(s => s.energy >= intro.energy + 0.12 * maxE || s.energy >= hiThr);
-  if (beat) put('BEAT', beat.start_ms, 'structure');
+  // BEAT: where the kick and bass are fully in. Untrimmed sections: a near-silent lead-in
+  // folded into the first section must not hide that the beat starts right after it.
+  const barLen = barLength(a);
+  let beatMs: number | null = null;
+  if (opts.bassInMs !== undefined) {
+    if (opts.bassInMs > (bars[0] ?? 0) + barLen * 0.5) {
+      const near = raw.find(s => Math.abs(s.start_ms - opts.bassInMs!) <= barLen * 1.05);
+      beatMs = near ? near.start_ms : opts.bassInMs;
+    }
+  } else {
+    // Sections only: the first section that is clearly in, after any cold open (loud start, then
+    // a quiet stretch of BEAT_DROPOUT_BARS+ bars in the first half).
+    const isIn = (s: StructureSection, ref: StructureSection) =>
+      (s.energy >= ref.energy + 0.12 * maxE || s.energy >= hiThr) && s.energy >= BEAT_IN_ENERGY * maxE;
+    let from = 0;
+    const halfMs = a.duration_ms / 2;
+    for (let i = 1; i < raw.length; i++) {
+      const s = raw[i];
+      if (s.start_ms < halfMs && s.bars >= BEAT_DROPOUT_BARS && s.energy < 0.35 * maxE
+          && raw.slice(0, i).some(p => p.energy >= BEAT_IN_ENERGY * maxE)) from = i;
+    }
+    if (from === 0 && raw[0].energy >= BEAT_IN_ENERGY * maxE) {
+      // Beat in from the start, no cold open: no BEAT pad.
+    } else {
+      const ref = raw[from];
+      const s = raw.slice(from + 1).find(s => isIn(s, ref));
+      if (s) beatMs = s.start_ms;
+    }
+  }
+  if (beatMs != null) put('BEAT', beatMs, 'structure');
+  const beat = beatMs == null ? undefined : secs.find(s => s.start_ms <= beatMs! + 1 && s.end_ms > beatMs!);
 
   // CORO 1–3: loud sections, excluding the intro (and the BEAT section when
   // there are enough other loud sections to fill the chorus pads).

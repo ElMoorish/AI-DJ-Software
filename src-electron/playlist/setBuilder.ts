@@ -32,6 +32,8 @@ export interface SetCandidate {
   /** INTRO and OUTRO cues (or estimates): what the track contributes to a mix. */
   mixInMs: number;
   mixOutMs: number;
+  /** BEAT cue: where the main beat starts (the incoming drop lands here). */
+  beatMs?: number | null;
   /** null = analysed before grid quality was recorded. */
   grid: GridQuality | null;
   embedding?: number[] | null;
@@ -64,6 +66,17 @@ export const TEMPO_WINDOW = 0.05;
 export const MIN_TRACK_MS = 120_000;
 /** Above this many tracks, ordering uses local search instead of the exact search. */
 const EXACT_ORDER_MAX = 11;
+
+/** A track whose main part (BEAT → OUTRO) is shorter than this is heard only briefly in a mix. */
+export const MIN_BODY_BARS = 48;
+
+/** Bars from the main beat (BEAT, else INTRO) to OUTRO; Infinity when unknown. */
+export function bodyBars(c: SetCandidate): number {
+  if (!(c.bpm > 0)) return Infinity;
+  const from = c.beatMs != null && c.beatMs > c.mixInMs ? c.beatMs : c.mixInMs;
+  return (c.mixOutMs - from) / (240_000 / c.bpm);
+}
+const shortBody = (c: SetCandidate) => bodyBars(c) < MIN_BODY_BARS;
 
 /** Below these, a kick lock is uncertain (seen: 30-50 ms flams with agreement ~0.7, sharpness ~1.7). */
 export const CONFIDENT_AGREEMENT = 0.85;
@@ -286,8 +299,10 @@ export function buildSet(all: SetCandidate[], req: SetRequest): SetResult {
   const pool: SetCandidate[] = [];
   // Weaker locks join to leave room to choose (1.5 x the length); tracker-only grids
   // only when the rest cannot fill the mix at all (they put tracks up to a beat off).
-  pool.push(...inRange.filter(c => gridTier(c.grid) === 2 && !seeds.includes(c)));
-  if (lengthOf([...seeds, ...pool]) < target * 1.5) pool.push(...inRange.filter(c => gridTier(c.grid) === 1 && !seeds.includes(c)));
+  // Tracks with a short main part (heard for well under a minute) come in only when needed.
+  pool.push(...inRange.filter(c => gridTier(c.grid) === 2 && !shortBody(c) && !seeds.includes(c)));
+  if (lengthOf([...seeds, ...pool]) < target * 1.5) pool.push(...inRange.filter(c => gridTier(c.grid) === 1 && !shortBody(c) && !seeds.includes(c)));
+  if (lengthOf([...seeds, ...pool]) < target * 1.5) pool.push(...inRange.filter(c => gridTier(c.grid) >= 1 && shortBody(c) && !seeds.includes(c)));
   if (lengthOf([...seeds, ...pool]) < target) pool.push(...inRange.filter(c => gridTier(c.grid) === 0 && !seeds.includes(c)));
   const everyone = [...seeds, ...pool];
   if (everyone.length < 2) throw new Error(`Not enough tracks around ${tempo.toFixed(1)} BPM to build a mix (found ${everyone.length}).`);

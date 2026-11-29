@@ -138,14 +138,19 @@ describe('transition planning', () => {
     const beatAt = p.startCtx + ((B.downbeats_ms[40] - p.toOffsetMs) / 1000) / p.toRate;
     expect(beatAt).toBeCloseTo(p.endCtx, 9);
     expect(p.swapCtx).toBeCloseTo(p.endCtx - p.beatSec, 9);
+    // the blend ends on the OUTRO downbeat instead of starting there
+    expect(p.fromStartMs).toBe(A.downbeats_ms[87 - 16]);
+    expect(p.endCtx).toBeCloseTo(ctxAtPos(anchorA, A.downbeats_ms[87] / 1000), 9);
     // a 10-bar intro: the blend is 8 bars, the drop still lands at the end
     const q = planTransition({ ...base, from: { ...base.from, outroMs: A.downbeats_ms[87] }, to: { ...base.to, beatMs: B.downbeats_ms[10] } })!;
     expect(q.bars).toBe(8);
     expect(q.toOffsetMs).toBe(B.downbeats_ms[2]);
+    expect(q.fromStartMs).toBe(A.downbeats_ms[87 - 8]);
     // a 6-bar intro cannot carry it: enter at INTRO, swap half way
     const r = planTransition({ ...base, from: { ...base.from, outroMs: A.downbeats_ms[87] }, to: { ...base.to, beatMs: B.downbeats_ms[6] } })!;
     expect(r.dropAligned).toBe(false);
     expect(r.toOffsetMs).toBe(B.downbeats_ms[0]);
+    expect(r.fromStartMs).toBe(A.downbeats_ms[87]);          // not drop-aligned: starts on OUTRO
   });
 
   it('blend gains: incoming up over the first 3/4, outgoing whole until its fade start', () => {

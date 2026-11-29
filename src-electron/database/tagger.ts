@@ -5,6 +5,7 @@
  */
 import { spawn } from 'child_process';
 import * as path from 'path';
+import { ffmpegPath } from '../audio/ffmpeg';
 import {
     Id3Frame, commFrame, geobFrame, readComm, readGeob, readTxxx, textFrame, txxxFrame, upsertFrames,
 } from './id3';
@@ -49,7 +50,7 @@ async function writeTagsViaFFmpeg(filePath: string, tags: AnalysisTags): Promise
             tmpPath,
         ];
 
-        const proc = spawn('ffmpeg', args, { stdio: 'ignore' });
+        const proc = spawn(ffmpegPath(), args, { stdio: 'ignore', windowsHide: true });
         proc.on('close', code => {
             if (code === 0) resolve();
             else reject(new Error(`ffmpeg tag write failed with code ${code}`));

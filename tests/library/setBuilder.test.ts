@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { buildSet, chooseTempo, gridTier, keyScore, orderSet, orderScore, sameSong, SetCandidate } from '../../src-electron/playlist/setBuilder';
+import { bodyBars, buildSet, chooseTempo, gridTier, keyScore, orderSet, orderScore, sameSong, SetCandidate } from '../../src-electron/playlist/setBuilder';
 
 const locked = { lock: 'kick' as const, regular: true, sharpness: 2.6 };
 let n = 0;
@@ -114,6 +114,17 @@ describe('set builder', () => {
     const short = buildSet([...loose, ...locked8], { durationMs: 40 * 60_000, lengthOf: per4 });
     expect(short.tracks.length).toBe(10);
     expect(short.notes.join(' ')).toMatch(/no steady grid/);
+  });
+
+  it('tracks with a short main part (BEAT → OUTRO under 48 bars) join only when needed', () => {
+    const bar = 240_000 / 125;
+    const full = Array.from({ length: 8 }, (_, i) => cand({ title: `Full ${'abcdefgh'[i]}${'abcdefgh'[i]}${'abcdefgh'[i]}` }));
+    const brief = Array.from({ length: 4 }, (_, i) => cand({ title: `Brief ${'wxyz'[i]}${'wxyz'[i]}${'wxyz'[i]}`, beatMs: 200_000 - 30 * bar }));
+    expect(bodyBars(brief[0])).toBeCloseTo(30, 6);
+    expect(bodyBars(full[0])).toBeGreaterThan(48);
+    const per4 = (ts: SetCandidate[]) => ts.length * 4 * 60_000;
+    expect(buildSet([...brief, ...full], { durationMs: 20 * 60_000, lengthOf: per4 }).tracks.every(t => t.title.startsWith('Full'))).toBe(true);
+    expect(buildSet([...brief, ...full], { durationMs: 40 * 60_000, lengthOf: per4 }).tracks.length).toBe(10);
   });
 
   it('explains what it could not do', () => {
