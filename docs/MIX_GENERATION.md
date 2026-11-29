@@ -52,10 +52,10 @@ Kick-attack position per track (solo parts) against one master grid, dropouts, s
 
 | Mix | Tracks | Kick spread / worst neighbour | Gaps | Worst dip | True peak |
 |---|---|---|---|---|---|
-| House | 11 | 7 / 4 ms | none | 5.5 LU | −0.8 dBFS |
-| Techno | 11 | 5 / 5 ms | none | 3.7 LU | −0.7 dBFS |
-| Afrobeats | 11 | 19 / 13 ms | none | 4.0 LU | −0.7 dBFS |
-| Brazilian funk | 12 | 6 / 4 ms | none | 7.6 LU | −0.6 dBFS |
+| House | 11 | 6 / 5 ms | none | 5.0 LU | −0.6 dBFS |
+| Techno | 12 | 6 / 6 ms | none | 4.2 LU | −0.7 dBFS |
+| Afrobeats | 11 | 19 / 14 ms | none | 3.5 LU | −0.7 dBFS |
+| Brazilian funk | 12 | 6 / 4 ms | none | 8.0 LU | −0.5 dBFS |
 
 Remaining dips come from breaks inside the tracks themselves (e.g. a pre-drop pause).
 
