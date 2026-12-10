@@ -50,11 +50,10 @@ async function download(url, sha256) {
   fs.writeFileSync(file, buf);
   const out = path.join(tmp, 'x');
   fs.mkdirSync(out);
-  if (file.endsWith('.zip') && process.platform === 'win32') {
-    execFileSync('powershell', ['-NoProfile', '-Command', `Expand-Archive -LiteralPath '${file}' -DestinationPath '${out}'`]);
-  } else {
-    execFileSync('tar', ['-xf', file, '-C', out]);
-  }
+  // Windows: the system bsdtar reads .zip. (Expand-Archive breaks when Windows PowerShell 5.1 is
+  // started from PowerShell 7, as on GitHub's runners, and Git's GNU tar can't read zips.)
+  const tar = process.platform === 'win32' ? path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
+  execFileSync(tar, ['-xf', file, '-C', out]);
   const bin = findBinary(out);
   if (!bin) throw new Error(`no ${exe} in the archive`);
   return bin;
