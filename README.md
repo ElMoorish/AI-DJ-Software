@@ -11,7 +11,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-0078d4?style=flat-square)](#-download)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue?style=flat-square)](./LICENSE)
 
-[Download](#-download) · [Features](#-features) · [How a mix is made](#-how-a-mix-is-made) · [Build from source](#-build-from-source) · [Docs](#-documentation)
+[Download](#-download) · [Features](#-features) · [How a mix is made](#-how-a-mix-is-made) · [Results](#-measured-results) · [Build from source](#-build-from-source) · [Docs](#-documentation)
 
 <br />
 
@@ -23,7 +23,7 @@
 
 ## Overview
 
-AI DJ reads the beat grid, key, energy and structure of every track in your library, places hot cues where a DJ would mix, and then puts tracks together into a set that flows. You can play that set live on two decks with Auto Mix, or render it to a single MP3 with a cue sheet.
+AI DJ reads the beat grid, key, energy and structure of every track in your library, places hot cues where a DJ would mix, and then puts tracks together into a set that flows. You can play that set live on two decks with Auto Mix, or render it to a single WAV, MP3 or FLAC file with a cue sheet.
 
 Everything runs locally. Analysis, vocal separation and rendering happen on your machine, and no audio is uploaded anywhere.
 
@@ -58,6 +58,7 @@ Get **`AI DJ Setup <version>.exe`** from the [latest release](https://github.com
 - Transitions of 4 to 32 bars on phrase lines, with the incoming drop landing as the blend ends and a **bass swap** on that drop.
 - **Vocal-safe transitions** (new in 1.0): two lead vocals never sing over each other. See below.
 - Loudness matching, a 4× oversampled limiter at −1.5 dBFS, and a `.cue` sheet indexed at each track change.
+- Output as **WAV** (16/24-bit), **MP3** (128–320 kbps) or **FLAC**.
 
 ### Live decks
 - Two decks with 3-band EQ, crossfader, loops, quantised hot cues and **SYNC** with a phase-locked loop.
@@ -87,14 +88,26 @@ In the test suite, the stem swap keeps each voice at least 47 dB down on the wro
 ```
  Add a music folder ─▶ Analyze ─▶ New Mix ─▶ Render Mix
                         │           │           │
-     beat grid, key, energy,   genre, length,  MP3 + .cue sheet,
+     beat grid, key, energy,   genre, length,  WAV/MP3/FLAC + .cue,
      structure, hot cues,      BPM range,      vocal-safe transitions,
      mixability, vocal map     energy arc      loudness-matched
 ```
 
 1. **Library → Add Folder**, then **Analyze** the tracks.
 2. **Playlists → New Mix**: pick a genre, length, BPM range and energy arc.
-3. Play it live with **Auto Mix**, or **Render Mix** to export an MP3.
+3. Play it live with **Auto Mix**, or **Render Mix** to export the finished mix.
+
+## 📊 Measured results
+
+Mixes generated and rendered from the app, checked from the output file alone: the kick of every track against one master grid, gaps, and true peak.
+
+| Mix | Tracks | Length | Kick spread | Gaps | True peak |
+|---|---|---|---|---|---|
+| House | 11 | 28.7 min | 5 ms | none | −1.0 dBFS |
+| Techno | 12 | 31.4 min | 8 ms | none | −0.8 dBFS |
+| Afrobeats | 11 | 31.0 min | 19 ms | none | −0.7 dBFS |
+
+Method and every run: [MIX_GENERATION.md § Verification](docs/MIX_GENERATION.md).
 
 ## 🛠️ Tech stack
 
@@ -116,25 +129,28 @@ cd AI-DJ-Software
 npm ci --legacy-peer-deps
 ```
 
-**Analysis engine** (from the repository root):
+**Analysis engine** (Windows PowerShell, from the repository root). These are the packages the release is built with. For an NVIDIA GPU, install the CUDA build of PyTorch from [pytorch.org](https://pytorch.org/get-started/locally/) instead of the CPU line:
 
-```bash
-python -m venv ml-sidecar/venv
-ml-sidecar\venv\Scripts\activate          # Windows
-# source ml-sidecar/venv/bin/activate     # macOS / Linux
-pip install -r ml-sidecar/requirements.txt
+```powershell
+python -m venv ml-sidecar\venv
+ml-sidecar\venv\Scripts\activate
+pip install torch==2.2.2 torchaudio==2.2.2 --index-url https://download.pytorch.org/whl/cpu
+pip install -r ml-sidecar/requirements-release.txt
 pip install --no-deps https://github.com/CPJKU/beat_this/archive/main.zip
+$env:AIDJ_PYTHON = "$PWD\ml-sidecar\venv\Scripts\python.exe"   # the Python the app starts the engine with
 ```
 
-**FFmpeg** needs a full build with Rubber Band and LAME. Put it on your `PATH`, set `AIDJ_FFMPEG`, or vendor it:
+**FFmpeg** needs a full build with Rubber Band and LAME. Fetch the build the release pins (checked by SHA-256):
 
-```bash
-npm run ffmpeg:vendor -- --from <path to ffmpeg.exe>
+```powershell
+node scripts/fetch-ffmpeg.mjs --url https://github.com/GyanD/codexffmpeg/releases/download/7.1/ffmpeg-7.1-full_build.zip --sha256 FA074A46B7BB862E37AA27CCD0522D22A1FE90AEC3A950C8E0C0C8622E0A03D1
 ```
 
-**Run the app:**
+or use your own: put it on your `PATH`, set `AIDJ_FFMPEG`, or run `npm run ffmpeg:vendor -- --from <path to ffmpeg.exe>`.
 
-```bash
+**Run the app** (in the same terminal, so `AIDJ_PYTHON` is set):
+
+```powershell
 npm run electron:dev
 ```
 
@@ -150,7 +166,7 @@ Pushing a tag such as `v1.0.1` runs the [Release workflow](.github/workflows/bui
 ### Tests
 
 ```bash
-npx vitest run tests
+npx vitest run tests/audio
 ```
 
 ### Optional: genre classifier models

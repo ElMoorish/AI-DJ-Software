@@ -92,7 +92,10 @@ async function initBackend() {
   } else {
     // Development: explicitly target Python 3.11 where the huge ML packages (Torch/ONNX) are installed.
     // relying on 'python' in spawn causes it to hit Python 3.13 or WindowsApps proxies.
-    sidecarCmd = process.platform === 'win32' ? 'C:\\Users\\aitsi\\AppData\\Local\\Programs\\Python\\Python311\\python.exe' : 'python3';
+    // AIDJ_PYTHON overrides it (any machine); otherwise the original dev path, then python on PATH.
+    const devPython = 'C:\\Users\\aitsi\\AppData\\Local\\Programs\\Python\\Python311\\python.exe';
+    sidecarCmd = process.env.AIDJ_PYTHON
+      || (process.platform === 'win32' ? (fs.existsSync(devPython) ? devPython : 'python') : 'python3');
     sidecarArgs = [path.join(app.getAppPath(), 'ml-sidecar', 'main.py')];
     console.log(`[AI DJ] Starting ML sidecar (dev): ${sidecarCmd} ${sidecarArgs[0]}`);
   }
