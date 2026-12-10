@@ -38,10 +38,11 @@ function chainFrom(ctx: FakeAudioContext) {
   const mid = low.outputs[0] as FakeBiquad;
   const high = mid.outputs[0] as FakeBiquad;
   const autoLow = high.outputs[0] as FakeBiquad;
-  const trim = autoLow.outputs[0] as FakeGain;               // auto gain
+  const autoMid = autoLow.outputs[0] as FakeBiquad;           // auto-mix vocal hand-over
+  const trim = autoMid.outputs[0] as FakeGain;               // auto gain
   const fader = trim.outputs[0] as FakeGain;
   const xfade = fader.outputs[0] as FakeGain;
-  return { src, declick, low, mid, high, autoLow, trim, fader, xfade };
+  return { src, declick, low, mid, high, autoLow, autoMid, trim, fader, xfade };
 }
 
 describe('AudioEngine loading and the PCM cache', () => {

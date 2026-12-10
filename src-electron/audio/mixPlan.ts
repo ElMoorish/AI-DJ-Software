@@ -5,7 +5,12 @@
  *
  * Pure functions only — no FFmpeg, no I/O — so the timeline can be tested and
  * the cue sheet can follow exactly what the renderer plays.
+ *
+ * Vocals (vocals.ts): with vocal maps, a mix-out whose overlap would lay two lead vocals on top
+ * of each other moves by whole phrases (or the blend shortens) onto instrumental bars, and each
+ * transition gets a vocal technique (stem swap, mid swap, echo out) for whatever clash is left.
  */
+import { chooseTechnique, clashBars, NO_VOCAL_HANDLING, VocalMap, VocalMode, VocalTransition } from './vocals';
 
 export interface MixTrackInput {
     title: string;
@@ -28,6 +33,15 @@ export interface MixTrackInput {
     transition_ms: number;
     /** The analysis locked this grid to the kick: render it exactly as analysed. */
     grid_locked?: boolean;
+    /** Where the track sings (from its Demucs vocal stem); missing = unknown. */
+    vocals?: VocalMap | null;
+    /** Instrumental stem (Demucs, everything but the vocals; same timeline as file_path), for stem swaps. */
+    instrumental_path?: string | null;
+}
+
+export interface PlanOptions {
+    /** How transitions treat vocals (default 'auto'). */
+    vocalMode?: VocalMode;
 }
 
 export interface PlannedTrack {
@@ -56,6 +70,8 @@ export interface PlannedTrack {
     dropAligned: boolean;
     /** Mix timeline: where this track takes over (the bass swap into it; 0 for the first). */
     takeoverMs: number;
+    /** Vocal handling of the transition into the next track. */
+    vocal: VocalTransition;
 }
 
 export interface MixPlan {
@@ -76,6 +92,9 @@ export const MIN_SOLO_BARS = 8;
 export const DROP_SWAP_MIN_BARS = 32;
 /** Mix-out points move in phrases of this many bars. */
 export const PHRASE_BARS = 8;
+/** A vocal clash may move the mix-out by up to this many bars either way (whole phrases). */
+export const VOCAL_MOVE_EARLIER_BARS = 32;
+export const VOCAL_MOVE_LATER_BARS = 16;
 /** Final fade at the end of the last track. */
 export const END_FADE_MS = 6000;
 
@@ -107,7 +126,8 @@ export function snapToBar(ms: number, firstDownbeatMs: number, barSrcMs: number)
 
 const floorTo = (x: number, step: number) => Math.floor(x / step) * step;
 
-export function planMix(inputs: MixTrackInput[]): MixPlan {
+export function planMix(inputs: MixTrackInput[], opts: PlanOptions = {}): MixPlan {
+    const vocalMode: VocalMode = opts.vocalMode ?? 'auto';
     const master = masterTempo(inputs.map(t => t.bpm ?? 0));
     const barMs = master > 0 ? 240_000 / master : 0;
 
@@ -155,40 +175,97 @@ export function planMix(inputs: MixTrackInput[]): MixPlan {
         let bars = 0;
         let transitionMs = 0;
         let dropAligned = false;
+        let vocal: VocalTransition = NO_VOCAL_HANDLING;
         if (next) {
             const both = tempoMatched && next.tempoMatched && barMs > 0;
             if (both) {
                 const requested = t.transition_ms >= 1000 ? Math.round(t.transition_ms / barMs / 4) * 4 : DEFAULT_TRANSITION_BARS;
-                bars = Math.min(MAX_TRANSITION_BARS, Math.max(MIN_TRANSITION_BARS, requested));
-                // Outgoing: the audio left after the mix-out point. Too little → start the mix
-                // earlier, by whole 8-bar phrases, as long as the track still plays on its own.
-                let tailBars = Math.floor((usableEnd - srcMixOut) / rate / barMs);
-                const want = Math.min(bars, MIN_TRANSITION_BARS * 4);
-                while (tailBars < want) {
-                    const earlier = srcMixOut - PHRASE_BARS * barSrc;
-                    if (earlier < minMixOut) break;
-                    srcMixOut = earlier;
-                    tailBars = Math.floor((usableEnd - srcMixOut) / rate / barMs);
-                }
-                // Incoming: its full beat (BEAT cue) should land as this track leaves, so the
-                // overlap is the intro's last `bars` bars — no longer than the intro the file has.
+                const requestedBars = Math.min(MAX_TRANSITION_BARS, Math.max(MIN_TRANSITION_BARS, requested));
                 const beatIn = next.t.beat_in_ms != null && next.barSrc > 0 ? snapToBar(next.t.beat_in_ms, next.fd, next.barSrc) : undefined;
                 const introBars = beatIn != null ? Math.floor(beatIn / next.barSrc + 1e-6) : Infinity;
-                if (introBars >= MIN_TRANSITION_BARS * 2) bars = Math.min(bars, floorTo(introBars, 4));
-                if (tailBars < bars) bars = tailBars >= MIN_TRANSITION_BARS ? floorTo(tailBars, 4) : Math.max(1, tailBars);
+                // Where the next track starts (as the next loop iteration will place it).
+                const nextStart = (override: number | undefined) => {
+                    const nsnap = (ms: number) => (next.tempoMatched || next.barSrc > 0 ? snapToBar(ms, next.fd, next.barSrc) : ms);
+                    let s0 = override ?? nsnap(next.t.mix_in_ms);
+                    if (next.barSrc > 0) while (s0 < 0) s0 += next.barSrc;
+                    else s0 = Math.max(0, s0);
+                    if (s0 >= next.t.duration_ms) s0 = 0;
+                    return s0;
+                };
+                /** Transition layout from a mix-out point and a length cap. */
+                const layout = (mixOut0: number, maxBars: number) => {
+                    let mo = mixOut0;
+                    let b = Math.min(requestedBars, maxBars);
+                    // Outgoing: the audio left after the mix-out point. Too little → start the mix
+                    // earlier, by whole 8-bar phrases, as long as the track still plays on its own.
+                    let tailBars = Math.floor((usableEnd - mo) / rate / barMs);
+                    const want = Math.min(b, MIN_TRANSITION_BARS * 4);
+                    while (tailBars < want) {
+                        const earlier = mo - PHRASE_BARS * barSrc;
+                        if (earlier < minMixOut) break;
+                        mo = earlier;
+                        tailBars = Math.floor((usableEnd - mo) / rate / barMs);
+                    }
+                    // Incoming: its full beat (BEAT cue) should land as this track leaves, so the
+                    // overlap is the intro's last `bars` bars — no longer than the intro the file has.
+                    if (introBars >= MIN_TRANSITION_BARS * 2) b = Math.min(b, floorTo(introBars, 4));
+                    if (tailBars < b) b = tailBars >= MIN_TRANSITION_BARS ? floorTo(tailBars, 4) : Math.max(1, tailBars);
+                    let override: number | undefined;
+                    let aligned = false;
+                    // A short intro (< 8 bars) can't carry the overlap: the next track then enters at its mix-in.
+                    if (beatIn != null && introBars >= MIN_TRANSITION_BARS * 2) {
+                        override = beatIn - b * next.barSrc;
+                        aligned = b >= MIN_TRANSITION_BARS;
+                    }
+                    // Drop-aligned: the blend ends on the OUTRO downbeat instead of starting there.
+                    // The outgoing track's last full phrase carries the incoming intro, and the drop
+                    // lands where the outgoing would wind down (not quiet outro over quiet intro).
+                    if (aligned) {
+                        const earlier = mo - b * barSrc;
+                        if (earlier >= srcStart + prevTransitionMs * rate + DROP_SWAP_MIN_BARS * barSrc) mo = earlier;
+                    }
+                    const clash = clashBars(t.vocals, mo, barSrc, next.t.vocals, nextStart(override), next.barSrc, b);
+                    return { mo, b, override, aligned, clash };
+                };
+
+                const base = layout(srcMixOut, requestedBars);
+                let best = base;
+                // With both instrumental stems the hand-over removes the clash completely: keep the
+                // phrase structure (and the full blend) as planned.
+                const stemsBoth = (vocalMode === 'auto' || vocalMode === 'swap') && !!t.instrumental_path && !!next.t.instrumental_path;
+                if (vocalMode !== 'off' && !stemsBoth && base.clash != null && base.clash > 0) {
+                    // Move the mix-out by whole phrases, and/or shorten the blend, onto instrumental bars.
+                    const score = (l: typeof base) => (l.clash ?? 0) * 8
+                        + Math.abs(l.mo - base.mo) / barSrc / PHRASE_BARS
+                        + Math.max(0, base.b - l.b) / 4 * 1.5;
+                    const shifts = [0];
+                    for (let m = PHRASE_BARS; m <= VOCAL_MOVE_EARLIER_BARS; m += PHRASE_BARS) shifts.push(-m);
+                    for (let m = PHRASE_BARS; m <= VOCAL_MOVE_LATER_BARS; m += PHRASE_BARS) shifts.push(m);
+                    for (const sh of shifts) {
+                        const mo0 = srcMixOut + sh * barSrc;
+                        if (mo0 < minMixOut || mo0 > usableEnd - MIN_TRANSITION_BARS * barSrc) continue;
+                        for (const cap of [requestedBars, 8, MIN_TRANSITION_BARS]) {
+                            if (cap > requestedBars) continue;
+                            const l = layout(mo0, cap);
+                            if (l.b < MIN_TRANSITION_BARS && base.b >= MIN_TRANSITION_BARS) continue;
+                            if (score(l) < score(best) - 1e-9) best = l;
+                        }
+                    }
+                }
+                srcMixOut = best.mo;
+                bars = best.b;
                 transitionMs = bars * barMs;
-                // A short intro (< 8 bars) can't carry the overlap: the next track then enters at its mix-in.
-                if (beatIn != null && introBars >= MIN_TRANSITION_BARS * 2) {
-                    startOverride = beatIn - bars * next.barSrc;
-                    dropAligned = bars >= MIN_TRANSITION_BARS;
-                }
-                // Drop-aligned: the blend ends on the OUTRO downbeat instead of starting there.
-                // The outgoing track's last full phrase carries the incoming intro, and the drop
-                // lands where the outgoing would wind down (not quiet outro over quiet intro).
-                if (dropAligned) {
-                    const earlier = srcMixOut - bars * barSrc;
-                    if (earlier >= srcStart + prevTransitionMs * rate + DROP_SWAP_MIN_BARS * barSrc) srcMixOut = earlier;
-                }
+                startOverride = best.override;
+                dropAligned = best.aligned;
+                const tech = chooseTechnique(vocalMode, best.clash, bars, !!t.instrumental_path, !!next.t.instrumental_path);
+                vocal = {
+                    ...tech,
+                    known: best.clash != null,
+                    clashBarsBefore: base.clash ?? 0,
+                    clashBars: best.clash ?? 0,
+                    movedBars: Math.round((best.mo - base.mo) / barSrc),
+                    shortenedFromBars: best.b < base.b ? base.b : 0,
+                };
             } else {
                 // Tempos too far apart to beat-match: a short blend instead.
                 bars = 0;
@@ -211,6 +288,7 @@ export function planMix(inputs: MixTrackInput[]): MixPlan {
             startMs, mixOutMs,
             transitionBars: bars, transitionMs, swapOffsetMs, dropAligned,
             takeoverMs: i === 0 ? 0 : planned[i - 1].mixOutMs + planned[i - 1].swapOffsetMs,
+            vocal,
         });
         timeline = mixOutMs;
         prevTransitionMs = transitionMs;

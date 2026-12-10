@@ -12,95 +12,10 @@
     "dist:win": "npm run build && electron-builder --win --publish=never",
     "dist:linux": "npm run build && electron-builder --linux --publish=never",
     "dist:all": "npm run build && electron-builder --win --linux --publish=never",
-    "prebuild:sidecar": "python ml-sidecar/build_sidecar.py --check",
-    "build:sidecar": "python ml-sidecar/build_sidecar.py",
+    "build:sidecar": "python ml-sidecar/prefetch_models.py && pyinstaller --noconfirm --distpath ml-sidecar/dist --workpath ml-sidecar/build ml-sidecar/mlsidecar.spec",
     "ffmpeg:vendor": "node scripts/fetch-ffmpeg.mjs",
     "test": "vitest",
     "lint": "eslint src --ext ts,tsx"
-  },
-  "build": {
-    "appId": "com.aidj.app",
-    "productName": "AI DJ",
-    "copyright": "Copyright © 2025 AI DJ",
-    "directories": {
-      "output": "release"
-    },
-    "files": [
-      "dist/**/*",
-      "dist-electron/**/*",
-      "package.json"
-    ],
-    "extraResources": [
-      {
-        "from": "vendor/ffmpeg/${platform}-${arch}",
-        "to": "ffmpeg"
-      },
-      {
-        "from": "ml-sidecar/dist/mlsidecar",
-        "to": "mlsidecar",
-        "filter": [
-          "**/*"
-        ]
-      }
-    ],
-    "win": {
-      "target": [
-        {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        },
-        {
-          "target": "portable",
-          "arch": [
-            "x64"
-          ]
-        }
-      ],
-      "icon": "assets/icon.ico",
-      "publisherName": "AI DJ"
-    },
-    "nsis": {
-      "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
-      "installerIcon": "assets/icon.ico",
-      "uninstallerIcon": "assets/icon.ico",
-      "createDesktopShortcut": true,
-      "createStartMenuShortcut": true,
-      "shortcutName": "AI DJ"
-    },
-    "linux": {
-      "target": [
-        {
-          "target": "AppImage",
-          "arch": [
-            "x64"
-          ]
-        },
-        {
-          "target": "deb",
-          "arch": [
-            "x64"
-          ]
-        }
-      ],
-      "icon": "assets/icon.png",
-      "category": "Audio"
-    },
-    "mac": {
-      "target": [
-        {
-          "target": "dmg",
-          "arch": [
-            "x64",
-            "arm64"
-          ]
-        }
-      ],
-      "icon": "assets/icon.icns",
-      "category": "public.app-category.music"
-    }
   },
   "dependencies": {
     "@qdrant/js-client-rest": "^1.17.0",

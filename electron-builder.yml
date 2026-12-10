@@ -1,74 +1,51 @@
-appId: com.aidj.desktop
+# The one electron-builder config (package.json has no "build" key).
+# Release: push a tag vX.Y.Z matching package.json "version"; .github/workflows/build.yml builds the
+# Windows installer and publishes it to that GitHub Release.
+appId: com.aidj.app
 productName: AI DJ
 copyright: Copyright © 2026 AI DJ
 
 directories:
-  output: dist-electron
-  buildResources: build
+  output: release
+  buildResources: assets
 
 files:
   - dist/**/*
   - dist-electron/**/*
-  - node_modules/**/*
-  - "!node_modules/*/{CHANGELOG.md,README.md,readme.md,readme}"
-  - "!node_modules/.cache/**"
+  - package.json
 
 extraResources:
-  # FFmpeg with Rubber Band + LAME (node scripts/fetch-ffmpeg.mjs); resolved by src-electron/audio/ffmpeg.ts.
+  # FFmpeg with Rubber Band + LAME (scripts/fetch-ffmpeg.mjs); found by src-electron/audio/ffmpeg.ts.
   - from: vendor/ffmpeg/${platform}-${arch}/
     to: ffmpeg/
-  - from: ml-sidecar/
-    to: ml-sidecar/
-    filter:
-      - "**/*.py"
-      - "**/*.json"
-      - "models/**"
+  # ML sidecar (PyInstaller, ml-sidecar/mlsidecar.spec): torch (CPU), Demucs, Beat This! and their
+  # weights. Started by src-electron/main.ts from resources/mlsidecar/.
+  - from: ml-sidecar/dist/mlsidecar/
+    to: mlsidecar/
 
-# ── Windows ────────────────────────────────────────────────────────────────
 win:
   target:
     - target: nsis
       arch: [x64]
-    - target: zip
-      arch: [x64]
-  icon: build/icon.ico
-  # Code signing — set CSC_LINK and CSC_KEY_PASSWORD env vars for a real cert
-  # signingHashAlgorithms: [sha256]
+  icon: assets/icon.ico
+  publisherName: AI DJ
 
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
-  installerIcon: build/icon.ico
-  uninstallerIcon: build/icon.ico
-  installerHeader: build/installerHeader.bmp
-  license: LICENSE.txt
+  installerIcon: assets/icon.ico
+  uninstallerIcon: assets/icon.ico
   createDesktopShortcut: always
   createStartMenuShortcut: true
   shortcutName: AI DJ
+  # The sidecar is ~1 GB unpacked: one installer file, no per-file differential package.
+  differentialPackage: false
 
-# ── macOS (future) ─────────────────────────────────────────────────────────
-mac:
-  target:
-    - target: dmg
-      arch: [x64, arm64]
-  icon: build/icon.icns
-  category: public.app-category.music
-
-dmg:
-  title: AI DJ ${version}
-  icon: build/icon.icns
-
-# ── Linux (future) ─────────────────────────────────────────────────────────
-linux:
-  target: [AppImage, deb]
-  icon: build/icons/
-  category: Audio
-
-# ── Auto-update ────────────────────────────────────────────────────────────
 publish:
   provider: github
-  owner: your-github-org
-  repo: ai-dj
+  owner: ElMoorish
+  repo: AI-DJ-Software
+  releaseType: release
 
-compression: maximum
-removePackageScripts: true
+# "normal": "maximum" takes very long on a 1 GB payload for little gain.
+compression: normal

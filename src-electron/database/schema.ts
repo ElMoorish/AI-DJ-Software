@@ -186,6 +186,16 @@ CREATE TABLE IF NOT EXISTS track_mixability (
     measured_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
+-- Where each track sings (Demucs vocal stem, per 100 ms frame) and its instrumental stem, for
+-- vocal-safe transitions. See database/vocalAnalysis.ts and audio/vocals.ts.
+CREATE TABLE IF NOT EXISTS track_vocals (
+    track_id TEXT PRIMARY KEY REFERENCES tracks(track_id) ON DELETE CASCADE,
+    map_json TEXT NOT NULL,
+    instrumental_path TEXT,
+    model TEXT,
+    analyzed_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
 -- 8 hot-cue pads per track. source='user' rows are never overwritten by AI generation.
 CREATE TABLE IF NOT EXISTS hot_cues (
     track_id TEXT NOT NULL REFERENCES tracks(track_id) ON DELETE CASCADE,

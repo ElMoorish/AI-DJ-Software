@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { AudioEngine } from '../../src/audio/webAudioEngine';
+import { AudioEngine, VOCAL_DIP_DB } from '../../src/audio/webAudioEngine';
 import { DECLICK_SEC } from '../../src/audio/params';
 import { BeatGrid, beatInBar, blendGains, ctxAtPos } from '../../src/audio/sync';
 import { FakeAudioBuffer, FakeAudioContext, FakeGain, ParamEvent } from './fakeAudio';
@@ -216,6 +216,36 @@ describe('auto mix', () => {
     expect(autoLowOf(engine, 'B').gain.events.at(-1)).toEqual({ kind: 'linearRamp', value: 0, time: plan.swapCtx + q });
     expect(autoLowOf(engine, 'A').gain.events.at(-1)).toEqual({ kind: 'linearRamp', value: -40, time: plan.swapCtx + q });
     expect(plan.swapCtx).toBeCloseTo(plan.startCtx + 8 * plan.barSec, 9);    // a downbeat, mid-blend
+    await engine.dispose();
+  });
+
+  it('hands the vocal range over on the swap bar line: B held back before it, A dipped after it', async () => {
+    const { engine, plan } = await mixing();
+    const midOf = (d: 'A' | 'B') => (engine as any).decks[d].autoMid;
+    const b = midOf('B').gain.events, a = midOf('A').gain.events;
+    expect(midOf('B').type).toBe('peaking');
+    expect(b.at(-2)).toEqual({ kind: 'setValueAtTime', value: VOCAL_DIP_DB, time: plan.swapCtx - plan.beatSec / 2 });
+    expect(b.at(-1)).toEqual({ kind: 'linearRamp', value: 0, time: plan.swapCtx });
+    expect(a.at(-2)).toEqual({ kind: 'setValueAtTime', value: 0, time: plan.swapCtx - plan.beatSec / 2 });
+    expect(a.at(-1)).toEqual({ kind: 'linearRamp', value: VOCAL_DIP_DB, time: plan.swapCtx });
+    // Cancelling glides both back to flat.
+    engine.cancelAutoMix();
+    for (const d of ['A', 'B'] as const) expect(midOf(d).gain.events.at(-1)).toMatchObject({ kind: 'setTargetAtTime', target: 0 });
+    await engine.dispose();
+  });
+
+  it('vocal hand-over can be turned off', async () => {
+    const { ctx, engine } = setup();
+    const gA = grid(124, 110, 990), gB = grid(128, 112, 1810);
+    load(engine, 'A', gA); load(engine, 'B', gB);
+    await engine.play('A');
+    ctx.currentTime = 60;
+    const res = engine.startAutoMix('A', 'B', { bars: 16, outroMs: gA.downbeats_ms[80], vocalSwap: false });
+    expect(res.ok).toBe(true);
+    for (const d of ['A', 'B'] as const) {
+      const ev = (engine as any).decks[d].autoMid.gain.events as ParamEvent[];
+      expect(ev.every(e => !('value' in e) || e.value === 0)).toBe(true);
+    }
     await engine.dispose();
   });
 

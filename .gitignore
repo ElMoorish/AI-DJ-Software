@@ -62,3 +62,7 @@ Thumbs.db
 
 # Bundled binaries (scripts/fetch-ffmpeg.mjs)
 vendor/
+
+# Sidecar release build (ml-sidecar/mlsidecar.spec, prefetch_models.py)
+ml-sidecar/dist/
+ml-sidecar/torch_hub/

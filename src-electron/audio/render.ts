@@ -16,6 +16,7 @@ import * as os from 'os';
 import { ffmpegPath, ffmpegStatus } from './ffmpeg';
 import { planMix, MixPlan, MixTrackInput, PlannedTrack, END_FADE_MS } from './mixPlan';
 import { activeRms, CROSSOVER_HZ, kickEnvelope, loudnessGain, LowPassLR4, refineKickGrid, transitionGains } from './mixDsp';
+import { dbToGain, MID_HIGH_HZ, NO_VOCAL_HANDLING, VocalMode, VocalTechnique } from './vocals';
 
 export type RenderFormat = 'wav' | 'mp3' | 'flac';
 export type RenderQuality = 'high' | 'standard' | 'compressed';
@@ -31,6 +32,8 @@ export interface RenderOptions {
     onError?: (msg: string) => void;
     /** Refine each beat grid against its kick before planning (default true). */
     lockGrids?: boolean;
+    /** How transitions treat vocals (default 'auto', see vocals.ts). */
+    vocalMode?: VocalMode;
 }
 
 export interface RenderReport {
@@ -39,7 +42,11 @@ export interface RenderReport {
     startSkippedMs?: number;
     durationMs: number;
     tracks: { title: string; artist: string; startMs: number; takeoverMs: number; rate: number; tempoMatched: boolean; gainDb: number; grid?: GridLock }[];
-    transitions: { from: string; to: string; atMs: number; bars: number; lengthMs: number; swapAtMs: number }[];
+    transitions: {
+        from: string; to: string; atMs: number; bars: number; lengthMs: number; swapAtMs: number;
+        /** Vocal handling: technique, bars where both sing (as first planned / as rendered), mix-out move. */
+        vocal: { technique: VocalTechnique; known: boolean; clashBarsBefore: number; clashBars: number; movedBars: number; shortenedFromBars: number; stemsUsed: number };
+    }[];
 }
 
 const QUALITY_SETTINGS: Record<RenderFormat, Record<RenderQuality, string[]>> = {
@@ -153,11 +160,31 @@ export function leadingSilenceFrames(x: Float32Array, sr: number): number {
     return f / sr > 0.25 ? Math.max(0, f - Math.round(0.005 * sr)) : 0;
 }
 
-interface Deck { p: PlannedTrack; buf: Float32Array; gain: number }
+export interface Deck {
+    p: PlannedTrack; buf: Float32Array; gain: number;
+    /** Instrumental stem over the transition into this track (frame 0 = this deck's frame 0). */
+    instIn?: Float32Array | null;
+    /** Instrumental stem over the transition out of this track (frame 0 = its mix-out). */
+    instOut?: Float32Array | null;
+}
 
-async function loadDeck(p: PlannedTrack, sr: number): Promise<Deck> {
+/** Stem decode; a missing or broken stem file falls back to the EQ hand-over (null). */
+async function decodeStem(file: string | null | undefined, startMs: number, endMs: number, rate: number, sr: number): Promise<Float32Array | null> {
+    if (!file || !(endMs > startMs)) return null;
+    try { return await decodeRegion(file, startMs, endMs, rate, sr); } catch (e) {
+        console.warn('[Render] instrumental stem not used:', (e as Error).message);
+        return null;
+    }
+}
+
+async function loadDeck(p: PlannedTrack, prev: PlannedTrack | undefined, sr: number): Promise<Deck> {
     const buf = await decodeRegion(p.input.file_path, p.srcStartMs, p.srcEndMs, p.rate, sr);
-    return { p, buf, gain: loudnessGain(activeRms(buf), TARGET_RMS) };
+    const d: Deck = { p, buf, gain: loudnessGain(activeRms(buf), TARGET_RMS) };
+    // Stems only over the overlaps that hand vocals over (same region start and stretch as the mix,
+    // so the two line up): the intro under the previous track, the outro under the next one.
+    if (prev?.vocal.stemIn) d.instIn = await decodeStem(p.input.instrumental_path, p.srcStartMs, p.srcStartMs + prev.transitionMs * p.rate, p.rate, sr);
+    if (p.vocal.stemOut) d.instOut = await decodeStem(p.input.instrumental_path, p.srcMixOutMs, p.srcEndMs, p.rate, sr);
+    return d;
 }
 
 /** Frame index (into a deck's buffer) of a mix-timeline position. */
@@ -174,15 +201,31 @@ function slice(d: Deck, from: number, to: number): Float32Array {
     return out;
 }
 
-/** Mix the overlap of A (outgoing) and B (incoming). */
+/** Copy frames [from, to) of a stem buffer with a deck's gain; past the end reads as silence. */
+function sliceStem(x: Float32Array | null | undefined, gain: number, from: number, to: number): Float32Array | null {
+    if (!x) return null;
+    return slice({ buf: x, gain } as Deck, from, to);
+}
+
+/** Echo of the outgoing track: delay in beats, feedback per repeat. */
+export const ECHO_BEATS = 1;
+export const ECHO_FEEDBACK = 0.55;
+export const ECHO_HIGHPASS_HZ = 300;
+
+/**
+ * Mix the overlap of A (outgoing) and B (incoming).
+ *
+ * Bass: handed over once, on a bar line (two kicks and two bass lines never play together).
+ * Vocals (A's plan `vocal`, see vocals.ts), handed over on the same bar line:
+ *  - stem swap: A's mix turns into its instrumental stem there, B plays its instrumental stem until then;
+ *  - mid swap (a side without a stem): that side's vocal band (160 Hz–3.5 kHz) is cut instead;
+ *  - echo out: A leaves on a one-beat echo of its mids and highs, two bars before B's drop.
+ */
 export function mixTransition(a: Deck, b: Deck, sr: number) {
     const p = a.p;
     const start = frameAt(a, p.mixOutMs, sr);
     const n = Math.round((p.transitionMs / 1000) * sr);
     const xa = slice(a, start, start + n), xb = slice(b, 0, n);
-    const la = new Float32Array(xa.length), lb = new Float32Array(xb.length);
-    new LowPassLR4(CROSSOVER_HZ, sr).process(xa, la);
-    new LowPassLR4(CROSSOVER_HZ, sr).process(xb, lb);
 
     const beatMatched = p.transitionBars > 0;
     const swap = beatMatched ? p.swapOffsetMs / p.transitionMs : -1;
@@ -190,19 +233,97 @@ export function mixTransition(a: Deck, b: Deck, sr: number) {
     const swapWidth = beatMatched ? beatMs / p.transitionMs : 0;     // the bass hand-over takes one beat
     // Drop-aligned: the outgoing track stays whole until its last bar, its bass until the drop.
     const aFadeStart = p.dropAligned ? Math.max(0.25, 1 - (4 * beatMs) / p.transitionMs) : 0.25;
+    const v = beatMatched ? (p.vocal ?? NO_VOCAL_HANDLING) : NO_VOCAL_HANDLING;
     const out = new Float32Array(xa.length);
+
+    if (v.technique === 'none') {
+        const la = new Float32Array(xa.length), lb = new Float32Array(xb.length);
+        new LowPassLR4(CROSSOVER_HZ, sr).process(xa, la);
+        new LowPassLR4(CROSSOVER_HZ, sr).process(xb, lb);
+        for (let f = 0; f < n; f++) {
+            const g = transitionGains(f / n, swap, swapWidth, aFadeStart);
+            for (let c = 0; c < 2; c++) {
+                const i = 2 * f + c;
+                out[i] = g.aLow * la[i] + g.aHigh * (xa[i] - la[i]) + g.bLow * lb[i] + g.bHigh * (xb[i] - lb[i]);
+            }
+        }
+        return out;
+    }
+
+    // ── Vocal hand-over ──
+    const beatF = Math.max(1, Math.round((beatMs / 1000) * sr));
+    const barF = 4 * beatF;
+    // On the bar line of the bass swap (the drop when drop-aligned): the hand-over ramp is the half beat before it.
+    const swapLineF = p.dropAligned ? n : Math.round(p.swapOffsetMs / 1000 * sr);
+    const echo = v.technique === 'echo-out';
+    // Echo out: A leaves two bars before the drop / at the swap, and its echo rings out over B's intro.
+    const echoAtF = echo ? Math.max(barF, Math.min(swapLineF, n - 2 * barF)) : n;
+    const openF = echo ? Math.min(n, Math.max(swapLineF, echoAtF + barF)) : swapLineF;   // B's voice in
+    const rampF = Math.max(1, Math.round(beatF / 2));
+    const ramp = (f: number, line: number) => Math.min(1, Math.max(0, (f - (line - rampF)) / rampF));
+
+    // Stems: A turns into its instrumental from the hand-over; B is its instrumental until then.
+    const aInst = v.stemOut ? sliceStem(a.instOut, a.gain, 0, n) : null;
+    const bInst = v.stemIn ? sliceStem(b.instIn, b.gain, 0, n) : null;
+    const ya = new Float32Array(xa.length), yb = new Float32Array(xb.length);
     for (let f = 0; f < n; f++) {
-        const g = transitionGains(f / n, swap, swapWidth, aFadeStart);
+        const ra = ramp(f, swapLineF), rb = ramp(f, openF);
         for (let c = 0; c < 2; c++) {
             const i = 2 * f + c;
-            out[i] = g.aLow * la[i] + g.aHigh * (xa[i] - la[i]) + g.bLow * lb[i] + g.bHigh * (xb[i] - lb[i]);
+            ya[i] = aInst ? (1 - ra) * xa[i] + ra * aInst[i] : xa[i];       // linear: the two are correlated
+            yb[i] = bInst ? rb * xb[i] + (1 - rb) * bInst[i] : xb[i];
+        }
+    }
+    // Three bands: low (< 160 Hz), mid = the vocal range (160 Hz–3.5 kHz), high. Linkwitz–Riley
+    // low- and high-pass pairs: they add back to a flat (all-pass) whole, and each band really
+    // rejects the others (a subtractive split leaks a third of the mids into the highs).
+    const split = (x: Float32Array) => {
+        const lo = new Float32Array(x.length), rest = new Float32Array(x.length);
+        const mid = new Float32Array(x.length), hi = new Float32Array(x.length);
+        new LowPassLR4(CROSSOVER_HZ, sr).process(x, lo);
+        new LowPassLR4(CROSSOVER_HZ, sr, true).process(x, rest);
+        new LowPassLR4(MID_HIGH_HZ, sr).process(rest, mid);
+        new LowPassLR4(MID_HIGH_HZ, sr, true).process(rest, hi);
+        return { lo, mid, hi };
+    };
+    const A = split(ya), B = split(yb);
+    const cut = dbToGain(v.midCutDb || -24);
+    const aMidCut = !aInst, bMidCut = !bInst;
+
+    // Echo line on A's mids and highs: fed over the beat before A leaves, then rings out.
+    const delayF = Math.round(ECHO_BEATS * beatF);
+    const echoBuf = echo ? new Float32Array(xa.length) : null;
+    // The echo carries no bass (a true high-pass: A's bass must leave with it, not ring on).
+    const echoIn = echo ? new Float32Array(xa.length) : null;
+    if (echoIn) new LowPassLR4(ECHO_HIGHPASS_HZ, sr, true).process(ya, echoIn);
+    const tailFadeF = beatF;
+    for (let f = 0; f < n; f++) {
+        const g = transitionGains(f / n, swap, swapWidth, aFadeStart);
+        const ra = ramp(f, swapLineF), rb = ramp(f, openF);
+        const aMid = aMidCut ? (1 - ra) + ra * cut : 1;
+        const bMid = bMidCut ? rb + (1 - rb) * cut : 1;
+        // Echo out: A's dry signal leaves over 1/8 beat at echoAt; its last beat feeds the echo.
+        const aDry = echo ? 1 - Math.min(1, Math.max(0, (f - echoAtF) / Math.max(1, beatF / 8))) : 1;
+        const send = echo && f >= echoAtF - beatF && f < echoAtF + beatF / 8 ? aDry : 0;
+        const tail = echo ? Math.min(1, Math.max(0, (n - f) / tailFadeF)) : 1;
+        for (let c = 0; c < 2; c++) {
+            const i = 2 * f + c;
+            const aRest = A.mid[i] * aMid + A.hi[i];
+            let y = aDry * (g.aLow * A.lo[i] + g.aHigh * aRest)
+                + g.bLow * B.lo[i] + g.bHigh * (B.mid[i] * bMid + B.hi[i]);
+            if (echoBuf) {
+                const fb = f >= delayF ? echoBuf[i - 2 * delayF] : 0;
+                echoBuf[i] = send * g.aHigh * echoIn![i] + ECHO_FEEDBACK * fb;
+                if (f >= echoAtF) y += tail * fb;
+            }
+            out[i] = y;
         }
     }
     return out;
 }
 
 export async function renderMix(opts: RenderOptions): Promise<RenderReport> {
-    const { output_path, format, quality, sample_rate: sr = 44100, onProgress, onError, lockGrids = true } = opts;
+    const { output_path, format, quality, sample_rate: sr = 44100, onProgress, onError, lockGrids = true, vocalMode = 'auto' } = opts;
     if (!opts.tracks.length) throw new Error('No tracks to render');
     // Fail before any work when this FFmpeg cannot do the job (instead of a skipped stretch or a broken file).
     const ff = await ffmpegStatus();
@@ -218,13 +339,13 @@ export async function renderMix(opts: RenderOptions): Promise<RenderReport> {
             const r = lockGrids ? await lockGrid(opts.tracks[i], sr) : { track: opts.tracks[i], lock: undefined };
             tracks.push(r.track); locks.push(r.lock);
         }
-        const plan: MixPlan = planMix(tracks);
+        const plan: MixPlan = planMix(tracks, { vocalMode });
         enc = startEncoder(output_path, format, quality, sr);
         const report: RenderReport = { masterBpm: plan.masterBpm, durationMs: 0, tracks: [], transitions: [] };
         const pct = (x: number) => 20 + Math.round(x * 77);
 
         onProgress?.(20, tracks[0].title);
-        let cur = await loadDeck(plan.tracks[0], sr);
+        let cur = await loadDeck(plan.tracks[0], undefined, sr);
         // No dead air at the start: skip the first track's leading silence (the timeline and
         // report are shifted to match), then a 5 ms fade-in so the first sample never clicks.
         const lead = leadingSilenceFrames(cur.buf, sr);
@@ -253,12 +374,17 @@ export async function renderMix(opts: RenderOptions): Promise<RenderReport> {
             await enc.write(slice(cur, pos, frameAt(cur, p.mixOutMs, sr)));
             onProgress?.(pct((i + 0.5) / plan.tracks.length), plan.tracks[i + 1].input.title);
 
-            const next = await loadDeck(plan.tracks[i + 1], sr);
+            const next = await loadDeck(plan.tracks[i + 1], p, sr);
             const out = mixTransition(cur, next, sr);
             await enc.write(out);
             report.transitions.push({
                 from: p.input.title, to: next.p.input.title, atMs: Math.round(p.mixOutMs), bars: p.transitionBars,
                 lengthMs: Math.round(p.transitionMs), swapAtMs: Math.round(p.mixOutMs + p.swapOffsetMs),
+                vocal: {
+                    technique: p.vocal.technique, known: p.vocal.known, clashBarsBefore: p.vocal.clashBarsBefore,
+                    clashBars: p.vocal.clashBars, movedBars: p.vocal.movedBars, shortenedFromBars: p.vocal.shortenedFromBars,
+                    stemsUsed: (cur.instOut ? 1 : 0) + (next.instIn ? 1 : 0),
+                },
             });
             cur = next;
             pos = out.length / 2;

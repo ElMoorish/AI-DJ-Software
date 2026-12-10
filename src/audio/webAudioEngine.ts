@@ -149,6 +149,7 @@ interface DeckChannel {
   eqHigh: BiquadFilterNode;
   /** Low shelf driven only by auto-mix bass swaps (user EQ stays untouched). */
   autoLow: BiquadFilterNode;
+  autoMid: BiquadFilterNode;
   /** Key-lock stage: input, equal-latency dry path, shifted (wet) path. */
   klIn: GainNode;
   dryDelay: DelayNode;
@@ -209,6 +210,14 @@ const PLL_TICK_MS = 100;
 /** Bass-kill depth for swaps (dB on a 200 Hz low shelf). */
 const BASS_KILL_DB = -40;
 const AUTO_LOW_HZ = 200;
+/**
+ * Vocal hand-over for auto-mix (as the renderer's mid swap): a broad dip on the vocal range.
+ * The incoming deck's voice is held back until the swap bar line, the outgoing one's after it,
+ * so two lead vocals don't run on top of each other through the blend.
+ */
+const AUTO_MID_HZ = 1100;
+const AUTO_MID_Q = 0.6;
+export const VOCAL_DIP_DB = -12;
 /** Points in scheduled crossfade curves. */
 const CURVE_POINTS = 128;
 /**
@@ -649,7 +658,7 @@ export class AudioEngine {
    * downbeat; the outgoing deck stops when the blend ends. All of it is
    * scheduled on the audio clock up front.
    */
-  startAutoMix(from: DeckId, to: DeckId, opts: { bars?: number; outroMs?: number | null; introMs?: number | null; beatMs?: number | null } = {}):
+  startAutoMix(from: DeckId, to: DeckId, opts: { bars?: number; outroMs?: number | null; introMs?: number | null; beatMs?: number | null; vocalSwap?: boolean } = {}):
     { ok: true; plan: TransitionPlan } | { ok: false; reason: string } {
     const ctx = this.context();
     const f = this.channels()[from];
@@ -696,6 +705,18 @@ export class AudioEngine {
     f.autoLow.gain.setValueAtTime(0, now);
     f.autoLow.gain.setValueAtTime(0, swapFrom);
     f.autoLow.gain.linearRampToValueAtTime(BASS_KILL_DB, swapTo);
+    // Vocal hand-over on the same bar line (the drop when drop-aligned), over the half beat before it.
+    const vocalSwap = opts.vocalSwap ?? true;
+    const vLine = plan.dropAligned ? plan.endCtx : plan.swapCtx;
+    const vFrom = vLine - plan.beatSec / 2;
+    t.autoMid.gain.cancelScheduledValues(now);
+    t.autoMid.gain.setValueAtTime(vocalSwap ? VOCAL_DIP_DB : 0, now);
+    t.autoMid.gain.setValueAtTime(vocalSwap ? VOCAL_DIP_DB : 0, vFrom);
+    t.autoMid.gain.linearRampToValueAtTime(0, vLine);
+    f.autoMid.gain.cancelScheduledValues(now);
+    f.autoMid.gain.setValueAtTime(0, now);
+    f.autoMid.gain.setValueAtTime(0, vFrom);
+    f.autoMid.gain.linearRampToValueAtTime(vocalSwap ? VOCAL_DIP_DB : 0, vLine);
     const entry = this.withPreroll(t, plan.toOffsetMs / 1000, plan.startCtx);
     this.startSource(t, entry.offsetSec, entry.when);
     t.playing = true;
@@ -767,9 +788,11 @@ export class AudioEngine {
     }
     this.crossfader = this.crossfaderAt(am, now);
     for (const ch of [f, t]) {
-      ch.autoLow.gain.cancelScheduledValues(now);
-      ch.autoLow.gain.setValueAtTime(ch.autoLow.gain.value, now);
-      ch.autoLow.gain.setTargetAtTime(0, now, SMOOTHING.eq);
+      for (const p of [ch.autoLow.gain, ch.autoMid.gain]) {
+        p.cancelScheduledValues(now);
+        p.setValueAtTime(p.value, now);
+        p.setTargetAtTime(0, now, SMOOTHING.eq);
+      }
     }
     for (const ch of [this.decks.A, this.decks.B]) {
       ch.xfade.gain.cancelScheduledValues(now);
@@ -804,6 +827,8 @@ export class AudioEngine {
     const now = this.ctx.currentTime;
     f.autoLow.gain.cancelScheduledValues(now);
     f.autoLow.gain.setValueAtTime(0, now + DECLICK_SEC * 2);   // silent by now: reset safely
+    f.autoMid.gain.cancelScheduledValues(now);
+    f.autoMid.gain.setValueAtTime(0, now + DECLICK_SEC * 2);
     t.sync = false;                                             // the incoming deck is the master now
     t.pll = 1;
     this.applyRate(t);
@@ -1063,6 +1088,11 @@ export class AudioEngine {
     autoLow.type = 'lowshelf';
     autoLow.frequency.value = AUTO_LOW_HZ;
     autoLow.gain.value = 0;
+    const autoMid = ctx.createBiquadFilter();
+    autoMid.type = 'peaking';
+    autoMid.frequency.value = AUTO_MID_HZ;
+    autoMid.Q.value = AUTO_MID_Q;
+    autoMid.gain.value = 0;
     const trim = ctx.createGain();
     const fader = ctx.createGain();
     const xfade = ctx.createGain();
@@ -1071,14 +1101,15 @@ export class AudioEngine {
     eqLow.connect(eqMid);
     eqMid.connect(eqHigh);
     eqHigh.connect(autoLow);
-    autoLow.connect(trim);
+    autoLow.connect(autoMid);
+    autoMid.connect(trim);
     trim.connect(fader);
     fader.connect(xfade);
     xfade.connect(master);
 
     const ch: DeckChannel = {
       id, meta: null, buffer: null, status: 'empty', error: null, loadToken: 0,
-      source: null, sourceGain: null, eqLow, eqMid, eqHigh, autoLow, trim, autoGainDb: 0, audibleEndMs: 0, fader, xfade,
+      source: null, sourceGain: null, eqLow, eqMid, eqHigh, autoLow, autoMid, trim, autoGainDb: 0, audibleEndMs: 0, fader, xfade,
       klIn, dryDelay, dryGain, wetGain, shifter: null, keyLock: true, klEngaged: false,
       playing: false, anchor: { contextTime: 0, positionSec: 0, rate: 1 }, prev: null,
       pausedSec: 0, cueSec: 0, loop: null, loopActive: false, rate: 1,

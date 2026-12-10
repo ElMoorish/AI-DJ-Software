@@ -24,6 +24,8 @@ import { SmartFolderRepository, SmartFolderRule } from './database/smartfolders'
 import { enrichTrack } from './database/musicbrainz';
 import { HotCueRepository } from './database/hotcues';
 import { StructureAnalyzer } from './database/structureAnalysis';
+import { VocalAnalyzer } from './database/vocalAnalysis';
+import { VocalMode, VOCAL_MODES } from './audio/vocals';
 import { generateHotCues } from '../src/audio/cues';
 import * as fs from 'fs';
 import * as crypto from 'crypto';
@@ -41,6 +43,7 @@ const AUDIO_READ_MAX_BYTES = 1024 * 1024 * 1024;
 let sequencer: PlaylistSequencer;
 let hotCues: HotCueRepository;
 let structureAnalyzer: StructureAnalyzer;
+let vocalAnalyzer: VocalAnalyzer;
 const batches = new BatchRunner();
 /** Parallel /analyze requests: the models are heavy (GPU + CPU); more just queues and times out. */
 const ANALYSIS_CONCURRENCY = 2;
@@ -113,6 +116,7 @@ async function initBackend() {
   devices = new DeviceManager();
   hotCues = new HotCueRepository(db);
   structureAnalyzer = new StructureAnalyzer(db, hotCues, mlApiKey);
+  vocalAnalyzer = new VocalAnalyzer(db, mlApiKey, path.join(app.getPath('userData'), 'stems', 'instrumental'));
   // The genre classifier's models are not shipped: take the genre from the folder layout.
   try {
     const n = await backfillFolderGenres(db as any);
@@ -470,8 +474,9 @@ function registerIpcHandlers(win: BrowserWindow) {
 
   ipcMain.handle('mixer:render', async (
     _event,
-    { playlistId, format, quality }: { playlistId: string; format: RenderFormat; quality: RenderQuality }
+    { playlistId, format, quality, vocalMode: vm }: { playlistId: string; format: RenderFormat; quality: RenderQuality; vocalMode?: VocalMode }
   ) => {
+    const vocalMode: VocalMode = vm && VOCAL_MODES.includes(vm) ? vm : 'auto';
     const playlist = await sequencer.loadPlaylist(playlistId);
     if (!playlist) throw new Error('Playlist not found');
 
@@ -509,11 +514,32 @@ function registerIpcHandlers(win: BrowserWindow) {
       };
     }));
 
+    // Vocal maps + instrumental stems (Demucs, once per track, cached): where each track sings,
+    // so no transition lays two lead vocals on top of each other. Without the sidecar or Demucs
+    // the render still goes ahead with the EQ hand-over.
+    const vocalNotes: string[] = [];
+    if (vocalMode !== 'off') {
+      for (let i = 0; i < playlist.tracks.length; i++) {
+        const id = (playlist.tracks[i].track as any).track_id as string;
+        const title = renderTracks[i].title;
+        const v = await vocalAnalyzer.ensure(id, (pct, stage) => win.webContents.send('mixer:render-progress', {
+          percent: 0, track: `Finding the vocals (${i + 1}/${playlist.tracks.length}, ${stage} ${Math.round(pct)}%): ${title}`,
+        }));
+        if (v) {
+          renderTracks[i].vocals = v.map;
+          renderTracks[i].instrumental_path = vocalMode === 'eq' ? null : v.instrumentalPath;
+        }
+      }
+      const missing = renderTracks.filter(t => !t.vocals).length;
+      if (missing) vocalNotes.push(`${missing} track(s) without a vocal map${vocalAnalyzer.unavailableReason() ? ` (${vocalAnalyzer.unavailableReason()})` : ''}: their transitions use the EQ hand-over.`);
+    }
+
     const report = await renderMix({
       tracks: renderTracks,
       output_path: filePath,
       format,
       quality,
+      vocalMode,
       onProgress: (pct, currentTrack) => {
         win.webContents.send('mixer:render-progress', { percent: pct, track: currentTrack });
       },
@@ -526,7 +552,7 @@ function registerIpcHandlers(win: BrowserWindow) {
     const cuePath = filePath.replace(/\.[^.\\/]+$/, '') + '.cue';
     try { fs.writeFileSync(cuePath, buildCueSheet(playlist.name, 'AI DJ', filePath, renderTracks, report.tracks.map(t => t.takeoverMs)), 'utf-8'); } catch (e) { console.warn('[Render] cue sheet not written:', e); }
     await db.audit('MIX_RENDER', playlistId, 'SUCCESS', `${format}:${filePath}`);
-    return { filePath, format, tracks: renderTracks.length, cueSheet: cuePath, report };
+    return { filePath, format, tracks: renderTracks.length, cueSheet: cuePath, report, vocalNotes };
   });
 
   // ────────────── AUDIO SYSTEM ──────────────

@@ -5,6 +5,7 @@ const ipc = (window as any).electron;
 
 type RenderFormat = 'wav' | 'mp3' | 'flac';
 type RenderQuality = 'high' | 'standard' | 'compressed';
+type VocalMode = 'auto' | 'swap' | 'eq' | 'echo' | 'off';
 
 interface Props {
     playlistId?: string;
@@ -36,9 +37,22 @@ const QUALITIES: QualityOption[] = [
     { id: 'compressed', label: 'Compact', description: 'WAV 16-bit / FLAC 3 / MP3 128k' },
 ];
 
+/** How transitions keep two lead vocals apart (src-electron/audio/vocals.ts). */
+const VOCAL_OPTIONS: { id: VocalMode; label: string; description: string }[] = [
+    { id: 'auto', label: 'Auto (recommended)', description: 'Overlaps moved onto instrumental bars; the rest handed over with stems, EQ or an echo-out' },
+    { id: 'swap', label: 'Vocal swap', description: 'Always hand the vocal over on the swap: stems when available, else the mid EQ' },
+    { id: 'eq', label: 'EQ only', description: 'Mid-band swap (160 Hz–3.5 kHz), no stem separation' },
+    { id: 'echo', label: 'Echo out', description: 'The outgoing track echoes out wherever the vocals would clash' },
+    { id: 'off', label: 'Off', description: 'Previous behaviour: bass swap only' },
+];
+
+interface TransitionVocal { technique: string; clashBarsBefore: number; clashBars: number; movedBars: number }
+
 const RenderModal: React.FC<Props> = ({ playlistId, onClose }) => {
     const [format, setFormat] = useState<RenderFormat>('wav');
     const [quality, setQuality] = useState<RenderQuality>('high');
+    const [vocalMode, setVocalMode] = useState<VocalMode>('auto');
+    const [vocalSummary, setVocalSummary] = useState<string[]>([]);
     const [rendering, setRendering] = useState(false);
     const [progress, setProgress] = useState(0);
     const [currentTrack, setCurrentTrack] = useState('');
@@ -78,12 +92,21 @@ const RenderModal: React.FC<Props> = ({ playlistId, onClose }) => {
         setCurrentTrack('');
 
         try {
-            const result = await ipc.invoke('mixer:render', { playlistId, format, quality });
+            const result = await ipc.invoke('mixer:render', { playlistId, format, quality, vocalMode });
             if (result.canceled) {
                 setRendering(false);
                 return;
             }
             setDone({ filePath: result.filePath, tracks: result.tracks });
+            const tr: TransitionVocal[] = (result.report?.transitions ?? []).map((t: any) => t.vocal).filter(Boolean);
+            const count = (k: string) => tr.filter(v => v.technique === k).length;
+            const moved = tr.filter(v => v.movedBars !== 0 && v.clashBars < v.clashBarsBefore).length;
+            const lines: string[] = [];
+            if (moved) lines.push(`${moved} transition(s) moved onto instrumental bars`);
+            if (count('stem-swap')) lines.push(`${count('stem-swap')} vocal swap(s) with stems`);
+            if (count('mid-swap')) lines.push(`${count('mid-swap')} EQ vocal swap(s)`);
+            if (count('echo-out')) lines.push(`${count('echo-out')} echo-out(s)`);
+            setVocalSummary([...lines, ...((result.vocalNotes as string[]) ?? [])]);
             setProgress(100);
         } catch (e: any) {
             setError(e.message ?? 'Render failed.');
@@ -170,6 +193,21 @@ const RenderModal: React.FC<Props> = ({ playlistId, onClose }) => {
                             </div>
                         </div>
 
+                        {/* Vocal handling */}
+                        <div className="mb-6">
+                            <label htmlFor="render-vocal-mode" className="text-xs font-bold text-text-muted uppercase tracking-widest mb-3 block">Vocals in transitions</label>
+                            <select
+                                id="render-vocal-mode"
+                                disabled={rendering}
+                                value={vocalMode}
+                                onChange={e => setVocalMode(e.target.value as VocalMode)}
+                                className="w-full p-3 rounded-xl border border-white/10 bg-white/5 text-sm"
+                            >
+                                {VOCAL_OPTIONS.map(o => <option key={o.id} value={o.id}>{o.label}</option>)}
+                            </select>
+                            <div className="text-xs text-text-muted mt-2">{VOCAL_OPTIONS.find(o => o.id === vocalMode)!.description}</div>
+                        </div>
+
                         {/* Progress */}
                         {rendering && (
                             <div className="mb-5 space-y-2">
@@ -216,6 +254,11 @@ const RenderModal: React.FC<Props> = ({ playlistId, onClose }) => {
                         <div>
                             <h3 className="text-lg font-bold mb-1">Render Complete!</h3>
                             <p className="text-sm text-text-muted">Successfully mixed {done.tracks} tracks to a continuous {format.toUpperCase()} file.</p>
+                            {vocalSummary.length > 0 && (
+                                <ul id="render-vocal-summary" className="text-xs text-text-muted mt-3 space-y-1">
+                                    {vocalSummary.map(l => <li key={l}>{l}</li>)}
+                                </ul>
+                            )}
                         </div>
                         <div className="flex gap-3">
                             <button onClick={onClose} className="btn bg-white/5 border-white/10 flex-1 justify-center py-2.5">Close</button>

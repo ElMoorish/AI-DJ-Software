@@ -1,0 +1,24 @@
+# What the packaged sidecar (main.py) imports at run time, for the Windows release build.
+# Install PyTorch first, CPU build (the installer must stay under GitHub's 2 GB per file):
+#   pip install torch==2.2.2 torchaudio==2.2.2 --index-url https://download.pytorch.org/whl/cpu
+# then:  pip install -r requirements-release.txt
+#        pip install --no-deps https://github.com/CPJKU/beat_this/archive/main.zip
+fastapi==0.111.0
+uvicorn==0.29.0
+pydantic==2.7.3
+python-multipart==0.0.9
+numpy==1.26.4
+scipy==1.13.0
+librosa==0.10.2
+soundfile==0.12.1
+soxr
+onnxruntime==1.17.1
+transformers==4.40.0
+huggingface_hub
+demucs==4.0.1
+pyacoustid==1.3.0
+mutagen==1.47.0
+rotary-embedding-torch
+einops
+tqdm
+pyinstaller==6.10.0
