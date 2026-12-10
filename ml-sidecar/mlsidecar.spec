@@ -23,8 +23,8 @@ if os.path.isdir(MODELS_DIR):
             datas.append((os.path.join(MODELS_DIR, f), 'models'))
 
 # PyTorch weights (main.py points TORCH_HOME here when frozen).
-if not os.path.isdir(os.path.join(HUB_DIR, 'checkpoints')):
-    raise SystemExit('ml-sidecar/torch_hub/checkpoints is missing: run python ml-sidecar/prefetch_models.py first')
+if not os.path.isdir(os.path.join(HUB_DIR, 'hub', 'checkpoints')):
+    raise SystemExit('ml-sidecar/torch_hub/hub/checkpoints is missing: run python ml-sidecar/prefetch_models.py first')
 datas.append((HUB_DIR, 'torch_hub'))
 
 for pkg in ('demucs', 'beat_this', 'rotary_embedding_torch', 'librosa', 'soxr', 'julius', 'openunmix', 'dora', 'lameenc'):

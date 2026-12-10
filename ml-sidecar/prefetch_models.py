@@ -28,7 +28,7 @@ def main() -> int:
     Audio2Beats(checkpoint_path="final0", device="cpu")
     print("Beat This! final0: ok")
 
-    ckpts = os.path.join(HUB, "checkpoints")
+    ckpts = os.path.join(torch.hub.get_dir(), "checkpoints")  # TORCH_HOME/hub/checkpoints
     for f in sorted(os.listdir(ckpts)):
         print(f"  {f}  {os.path.getsize(os.path.join(ckpts, f)) / 2**20:.0f} MB")
     return 0

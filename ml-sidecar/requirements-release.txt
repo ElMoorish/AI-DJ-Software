@@ -3,6 +3,9 @@
 #   pip install torch==2.2.2 torchaudio==2.2.2 --index-url https://download.pytorch.org/whl/cpu
 # then:  pip install -r requirements-release.txt
 #        pip install --no-deps https://github.com/CPJKU/beat_this/archive/main.zip
+# Pinned so no dependency upgrades the CPU build to a newer (much larger) torch.
+torch==2.2.2
+torchaudio==2.2.2
 fastapi==0.111.0
 uvicorn==0.29.0
 pydantic==2.7.3
