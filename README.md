@@ -1,138 +1,188 @@
 <div align="center">
-  <img src="./assets/logo.png" alt="AI DJ Logo" width="200" />
-  <h1>🎛️ AI DJ</h1>
-  <p><strong>An open-source, AI-native desktop DJ application running entirely locally.</strong></p>
-  
-  <p>
-    <a href="#-features"><img src="https://img.shields.io/badge/Features-Local_ML-6c63ff?style=for-the-badge&logo=pytorch" alt="Features" /></a>
-    <a href="#-tech-stack"><img src="https://img.shields.io/badge/Tech-Electron_%7C_React-00d4ff?style=for-the-badge&logo=react" alt="Tech" /></a>
-    <a href="#-open-source-visibility"><img src="https://img.shields.io/badge/Open-Source-brightgreen?style=for-the-badge" alt="Open Source" /></a>
-  </p>
-</div>
+
+<img src="./assets/logo.png" alt="AI DJ logo" width="140" />
+
+# AI DJ
+
+**A desktop DJ app that analyses your music library, builds sets, and renders finished DJ mixes on your own computer.**
+
+[![Latest release](https://img.shields.io/github/v/release/ElMoorish/AI-DJ-Software?style=flat-square&color=6c63ff)](https://github.com/ElMoorish/AI-DJ-Software/releases/latest)
+[![Release build](https://img.shields.io/github/actions/workflow/status/ElMoorish/AI-DJ-Software/build.yml?style=flat-square&label=build)](https://github.com/ElMoorish/AI-DJ-Software/actions/workflows/build.yml)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-0078d4?style=flat-square)](#-download)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue?style=flat-square)](./LICENSE)
+
+[Download](#-download) · [Features](#-features) · [How a mix is made](#-how-a-mix-is-made) · [Build from source](#-build-from-source) · [Docs](#-documentation)
 
 <br />
 
-<div align="center">
-  <!-- Place your actual recorded UI GIF here! -->
-  <img src="./assets/library_screenshot.png" alt="AI DJ Demo" width="100%" style="border-radius: 12px; box-shadow: 0 8px 24px rgba(0,0,0,0.5);" />
+<img src="./assets/library_screenshot.png" alt="AI DJ: library, two decks and mixer" width="100%" />
+
 </div>
 
 ---
 
-## 🚀 The Concept
+## Overview
 
-**AI DJ** brings sophisticated machine learning to automated playlist generation and micro-genre classification. Unlike cloud-based solutions, this app is **Offline-First & SOC2 Compliant**—all audio analysis, AI inference, and rendering happen directly on your machine. Zero audio data leaves your device.
+AI DJ reads the beat grid, key, energy and structure of every track in your library, places hot cues where a DJ would mix, and then puts tracks together into a set that flows. You can play that set live on two decks with Auto Mix, or render it to a single MP3 with a cue sheet.
 
-<div align="center">
-  <img src="./assets/library_screenshot.png" alt="Mixer View" style="border-radius: 8px;" />
-</div>
+Everything runs locally. Analysis, vocal separation and rendering happen on your machine, and no audio is uploaded anywhere.
 
-## 🧠 Model Weights
+## 📥 Download
 
-To keep the repository lightweight, the pre-trained ONNX models are hosted on **Hugging Face**.
+Get **`AI DJ Setup <version>.exe`** from the [latest release](https://github.com/ElMoorish/AI-DJ-Software/releases/latest) and run it.
 
-1. **Download the models** from: [Themoor/Ai-DJ-Mixer](https://huggingface.co/Themoor/Ai-DJ-Mixer)
-2. Place all `.onnx`, `.onnx.data`, and `.json` files into the `ml-sidecar/models/` directory.
+| | |
+|---|---|
+| **System** | Windows 10 or 11, 64-bit |
+| **Included** | The app, the Python analysis engine, FFmpeg with Rubber Band, and the Demucs vocal model. Nothing else to install. |
+| **GPU** | Not required. The release uses the CPU build of PyTorch. |
 
-### Quick Install (CLI)
-If you have the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli) installed:
+> **Windows SmartScreen:** the installer is not code-signed yet, so Windows may show "Windows protected your PC". Click **More info → Run anyway**.
+
+## ✨ Features
+
+### Library analysis
+- **Beat grid and tempo** with [Beat This!](https://github.com/CPJKU/beat_this), locked onto the kick attack, with half/double-time folding.
+- **Key** in Camelot notation, **perceived energy** (0–1), and **song structure** (intro, drop, breakdown, outro).
+- **Eight automatic hot cues** per track, including the bar where the kick and bass are fully in.
+- **Mixability check** that flags acapellas, sample packs, long silences and dropouts, and finds where a track's own fade-out starts.
+- **Genre** taken from your folder names, with smart folders and filters by genre, BPM range and energy.
+
+### Set building
+- Builds a set of the length you ask for from a genre and BPM range.
+- Scores every path on **harmonic compatibility (Camelot wheel)**, tempo steps, similarity, the **energy arc** you pick, and beat-grid confidence.
+- Never repeats a song, and explains which tracks it left out and why.
+
+### Mix rendering
+- One master tempo, time-stretched with **Rubber Band** so the key stays the same.
+- Transitions of 4 to 32 bars on phrase lines, with the incoming drop landing as the blend ends and a **bass swap** on that drop.
+- **Vocal-safe transitions** (new in 1.0): two lead vocals never sing over each other. See below.
+- Loudness matching, a 4× oversampled limiter at −1.5 dBFS, and a `.cue` sheet indexed at each track change.
+
+### Live decks
+- Two decks with 3-band EQ, crossfader, loops, quantised hot cues and **SYNC** with a phase-locked loop.
+- **Auto Mix A→B** follows the same rules as the renderer, scheduled on the audio clock.
+- Automatic gain on every deck to the renderer's loudness target.
+
+### Export to other DJ software
+- **Write Tags:** BPM, key, genre, mood and energy, plus the 8 hot cues as Serato Markers2 in MP3 files. Other tags and the audio are left untouched.
+- **Playlists:** Rekordbox XML (beat grid, hot cues, key), extended M3U, and CSV.
+
+## 🎤 Vocal-safe transitions
+
+Clashing vocals are the most audible mistake in a blend. AI DJ separates each track once with **Demucs (htdemucs)**, maps where it is sung, and handles every transition the way a DJ would. Choose the mode in **Render → Vocals in transitions**:
+
+| Mode | What happens |
+|---|---|
+| **Auto** (default) | Moves the overlap onto instrumental bars where possible, then picks the best technique for what is left |
+| **Vocal swap** | The outgoing track turns into its instrumental at the swap, so the voices never overlap |
+| **EQ only** | Cuts the vocal band (160 Hz–3.5 kHz) of one side at the swap, without stems |
+| **Echo out** | The outgoing track leaves on a one-beat echo of its mids and highs |
+| **Off** | Bass swap only |
+
+In the test suite, the stem swap keeps each voice at least 47 dB down on the wrong side of the swap. The first render of a track takes longer while Demucs separates it, and the result is cached for later mixes.
+
+## 🔄 How a mix is made
+
+```
+ Add a music folder ─▶ Analyze ─▶ New Mix ─▶ Render Mix
+                        │           │           │
+     beat grid, key, energy,   genre, length,  MP3 + .cue sheet,
+     structure, hot cues,      BPM range,      vocal-safe transitions,
+     mixability, vocal map     energy arc      loudness-matched
+```
+
+1. **Library → Add Folder**, then **Analyze** the tracks.
+2. **Playlists → New Mix**: pick a genre, length, BPM range and energy arc.
+3. Play it live with **Auto Mix**, or **Render Mix** to export an MP3.
+
+## 🛠️ Tech stack
+
+| Layer | Technologies |
+|---|---|
+| Desktop app | Electron 30, React 18, TypeScript, Vite, Zustand, Tailwind CSS |
+| Data | SQLite (better-sqlite3, WAL mode) |
+| Analysis engine | Python 3.11, FastAPI, PyTorch, Demucs, Beat This!, librosa, ONNX Runtime, packaged with PyInstaller |
+| Audio | Web Audio API (live decks); FFmpeg and Rubber Band (rendering, tags) |
+| Release | electron-builder (NSIS installer), GitHub Actions |
+
+## 🧑‍💻 Build from source
+
+**Prerequisites:** Node.js 20, Python 3.11, and Git. An NVIDIA GPU speeds up analysis and Demucs but is optional.
+
+```bash
+git clone https://github.com/ElMoorish/AI-DJ-Software.git
+cd AI-DJ-Software
+npm ci --legacy-peer-deps
+```
+
+**Analysis engine** (from the repository root):
+
+```bash
+python -m venv ml-sidecar/venv
+ml-sidecar\venv\Scripts\activate          # Windows
+# source ml-sidecar/venv/bin/activate     # macOS / Linux
+pip install -r ml-sidecar/requirements.txt
+pip install --no-deps https://github.com/CPJKU/beat_this/archive/main.zip
+```
+
+**FFmpeg** needs a full build with Rubber Band and LAME. Put it on your `PATH`, set `AIDJ_FFMPEG`, or vendor it:
+
+```bash
+npm run ffmpeg:vendor -- --from <path to ffmpeg.exe>
+```
+
+**Run the app:**
+
+```bash
+npm run electron:dev
+```
+
+### Building the Windows installer
+
+```bash
+npm run build:sidecar   # bundles the analysis engine and model weights with PyInstaller
+npm run dist:win        # builds release/AI DJ Setup <version>.exe
+```
+
+Pushing a tag such as `v1.0.1` runs the [Release workflow](.github/workflows/build.yml), which builds the engine, runs the tests, and publishes the installer to GitHub Releases.
+
+### Tests
+
+```bash
+npx vitest run tests
+```
+
+### Optional: genre classifier models
+
+The release names genres from your folder structure. The repository also contains a training pipeline for hierarchical genre classifiers based on the Audio Spectrogram Transformer (`ml-sidecar/train_specialist_ast.py` and related scripts). Pre-trained ONNX models are on Hugging Face at [Themoor/Ai-DJ-Mixer](https://huggingface.co/Themoor/Ai-DJ-Mixer):
+
 ```bash
 hf download Themoor/Ai-DJ-Mixer --local-dir ml-sidecar/models
 ```
 
-## ✨ Key Features
+## 📚 Documentation
 
-### 🧠 Hierarchical Genre Classification (AST)
-Powered by MIT's **Audio Spectrogram Transformer**, a macro model routes your tracks to highly specialized, custom-trained subgenre models:
-*   🔥 **Brazilian Funk** — Discriminates between *Carioca, Mandelão, Automotivo, 150BPM, Brega Funk, and Ostentação.*
-*   💀 **Phonk** — Identifies *American Phonk* vs *Brazilian Phonk* crossovers.
-*   🎛️ **House & Techno** — Sorts into 14 distinct underground subgenres (Peak Time, Acid, Slap, Minimal, etc.)
+| Document | Covers |
+|---|---|
+| [ANALYSIS_AND_CUES.md](docs/ANALYSIS_AND_CUES.md) | Beat tracking, sections, the 8 hot cues, and how they were verified |
+| [MIX_GENERATION.md](docs/MIX_GENERATION.md) | Set building, rendering, vocal-safe transitions, measured results |
+| [SEAMLESS_MIXING.md](docs/SEAMLESS_MIXING.md) | SYNC, phase lock, quantised cues and Auto Mix |
+| [AUDIO_ENGINE.md](docs/AUDIO_ENGINE.md) | The live Web Audio engine and its signal graph |
+| [WAVEFORM_UI.md](docs/WAVEFORM_UI.md) | The high-resolution waveform view |
+| [LIBRARY_TAGS_EXPORT.md](docs/LIBRARY_TAGS_EXPORT.md) | Tag writing, Rekordbox/M3U/CSV export, FFmpeg setup |
 
-### 🎚️ Intelligent Mix Sequencer
-An AI **lookahead tree search** selects the perfect next track based on:
-*   **Camelot Wheel Harmonic Mixing** 🎶
-*   **BPM Compatibility** ⏱️
-*   **Energy / Mood Arcs** 📈 (Build, Peak, Cool-down, Wave)
+## 🙏 Acknowledgements
 
-### 🎧 FFmpeg Render Engine
-Generates flawless, gapless MP3 mixes complete with professional DJ transitions including **EQ sweeps, echo-outs, and backspins**.
+- [Demucs](https://github.com/facebookresearch/demucs) (Meta AI) for vocal separation
+- [Beat This!](https://github.com/CPJKU/beat_this) (CPJKU) for beat and downbeat tracking
+- [Rubber Band](https://breakfastquay.com/rubberband/) and [FFmpeg](https://ffmpeg.org/) for time-stretching and rendering
+- [Mixxx](https://github.com/mixxxdj/mixxx) and [serato-tags](https://github.com/Holzhaus/serato-tags) for open documentation of DJ file formats
 
-### 🔍 Semantic Audio Search
-Powered by 512-dim **CLAP embeddings**, allowing you to search your local library using text prompts like *"dark driving bass"* or *"melodic euphoric vocals"*.
+## 📄 License
 
----
+Released under the [Apache License 2.0](./LICENSE).
 
-## 🛠️ Tech Stack
-
-| Domain | Technologies |
-| :--- | :--- |
-| **Frontend** | Electron, React 18, Vite, TypeScript, Zustand, TailwindCSS |
-| **Backend** | Node.js (Main Process), better-sqlite3 (WAL mode) |
-| **ML Sidecar** | Python 3.11, FastAPI, ONNX Runtime, librosa, PyTorch |
-| **Audio Engine** | FFmpeg, FFprobe (Local binaries) |
-
----
-
-## ⚡ Getting Started
-
-### Prerequisites
-*   Node.js 18+
-*   Python 3.11+
-*   FFmpeg with Rubber Band and LAME (e.g. a "full" build), on your `PATH`, in `vendor/ffmpeg/<platform>-<arch>/` (`npm run ffmpeg:vendor -- --from <ffmpeg>`), or set via `AIDJ_FFMPEG`. The Render dialog says what is missing. See `docs/LIBRARY_TAGS_EXPORT.md`.
-*   *(Optional but recommended)* NVIDIA GPU for CUDA-accelerated inference.
-
-### Installation
-
-1. **Clone the repository:**
-   ```bash
-   git clone https://github.com/ElMoorish/AI-DJ-Software.git
-   cd ai-dj
-   ```
-
-2. **Install Frontend Dependencies:**
-   ```bash
-   npm install
-   ```
-
-3. **Setup the Python ML Sidecar:**
-   We use a dedicated virtual environment for the heavy lifting.
-   ```bash
-   cd ml-sidecar
-   python -m venv venv
-   
-   # Windows
-   source venv/Scripts/activate
-   # Mac/Linux
-   # source venv/bin/activate
-   
-   pip install -r requirements.txt
-   ```
-
-4. **Download the ONNX Models:**
-   The repository is kept lightweight by hosting models on Hugging Face.
-   ```bash
-   hf download Themoor/Ai-DJ-Mixer --local-dir ml-sidecar/models
-   ```
-
-5. **Run the App:**
-   ```bash
-   cd ..
-   npm run electron:dev
-   ```
-
----
-
-## 📈 Open Source Visibility & Forking
-
-This project builds upon the shoulders of giants in the audio ML notation and Electron communities. If you are discovering this project and want to help increase its visibility, please consider starring ⭐ this repository and exploring our upstream inspirations:
-
-*   [LAION-AI/CLAP](https://github.com/LAION-AI/CLAP) — The incredible contrastive language-audio pretraining ecosystem.
-*   [electron-react-boilerplate](https://github.com/electron-react-boilerplate/electron-react-boilerplate) — The rock-solid foundation for our desktop shell.
-*   [Mixxx](https://github.com/mixxxdj/mixxx) — The legendary open-source DJ software that paved the way.
-
-**Want to train your own models?** The repository includes our custom scraping and training pipeline (`auto_scrape_edm.py` and `train_specialist_ast.py`) to fine-tune the AST models on your own granular subgenres using SoundCloud data!
-
----
 <div align="center">
-  <i>Built with 🎵 by <a href="https://www.moorish.dev">Moorish.dev</a>.</i>
+<sub>Built by <a href="https://www.moorish.dev">Moorish.dev</a></sub>
 </div>
