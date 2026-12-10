@@ -91,8 +91,9 @@ jobs:
           npx electron-builder --win --publish ${{ startsWith(github.ref, 'refs/tags/v') && 'always' || 'never' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CSC_LINK: ${{ secrets.CSC_LINK }}
-          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          # Unsigned for now. With a code-signing certificate, add CSC_LINK and CSC_KEY_PASSWORD
+          # secrets and pass them here (an empty CSC_LINK makes electron-builder fail).
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 
       - uses: actions/upload-artifact@v4
         with:
