@@ -1,6 +1,6 @@
 # The one electron-builder config (package.json has no "build" key).
 # Release: push a tag vX.Y.Z matching package.json "version"; .github/workflows/build.yml builds the
-# Windows installer and publishes it to that GitHub Release.
+# Windows installer and the macOS (Apple Silicon) disk image and publishes both to that GitHub Release.
 appId: com.aidj.app
 productName: AI DJ
 copyright: Copyright © 2026 AI DJ
@@ -15,7 +15,8 @@ files:
   - package.json
 
 extraResources:
-  # FFmpeg with Rubber Band + LAME (scripts/fetch-ffmpeg.mjs); found by src-electron/audio/ffmpeg.ts.
+  # FFmpeg with Rubber Band + LAME; found by src-electron/audio/ffmpeg.ts.
+  # Windows: scripts/fetch-ffmpeg.mjs --url. macOS: scripts/build-ffmpeg-macos.sh.
   - from: vendor/ffmpeg/${platform}-${arch}/
     to: ffmpeg/
   # ML sidecar (PyInstaller, ml-sidecar/mlsidecar.spec): torch (CPU), Demucs, Beat This! and their
@@ -29,6 +30,24 @@ win:
       arch: [x64]
   icon: assets/icon.ico
   publisherName: AI DJ
+
+mac:
+  target:
+    - target: dmg
+      arch: [arm64]
+  # electron-builder makes the .icns from this 1024 px PNG.
+  icon: assets/icon.png
+  category: public.app-category.music
+  # No Developer ID certificate yet: electron-builder signs nothing, and scripts/macos-after-pack.js
+  # signs the app ad hoc (Apple Silicon runs no unsigned code). With a certificate, remove this line
+  # and the hook, and add CSC_LINK / CSC_KEY_PASSWORD (and notarization) in the workflow.
+  identity: null
+
+dmg:
+  sign: false
+
+# macOS only (does nothing for other platforms): ad hoc signature for the packed .app.
+afterPack: scripts/macos-after-pack.js
 
 nsis:
   oneClick: false

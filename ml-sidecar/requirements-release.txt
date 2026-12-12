@@ -1,11 +1,19 @@
-# What the packaged sidecar (main.py) imports at run time, for the Windows release build.
-# Install PyTorch first, CPU build (the installer must stay under GitHub's 2 GB per file):
+# What the packaged sidecar (main.py) imports at run time, for the release builds.
+#
+# Windows: install PyTorch first, CPU build (the installer must stay under GitHub's 2 GB per file):
 #   pip install torch==2.2.2 torchaudio==2.2.2 --index-url https://download.pytorch.org/whl/cpu
 # then:  pip install -r requirements-release.txt
 #        pip install --no-deps https://github.com/CPJKU/beat_this/archive/main.zip
 # Pinned so no dependency upgrades the CPU build to a newer (much larger) torch.
-torch==2.2.2
-torchaudio==2.2.2
+#
+# macOS (Apple Silicon): only the last two commands. The PyPI wheel has the Metal (MPS) GPU
+# backend built in. It is a newer torch because 2.2.2 cannot run these models on MPS (no FFT or
+# complex numbers there, and Demucs's first convolution is refused); with 2.7.1 Beat This! and
+# Demucs give the CPU's results on the Apple GPU.
+torch==2.2.2; sys_platform != "darwin"
+torchaudio==2.2.2; sys_platform != "darwin"
+torch==2.7.1; sys_platform == "darwin"
+torchaudio==2.7.1; sys_platform == "darwin"
 fastapi==0.111.0
 uvicorn==0.29.0
 pydantic==2.7.3

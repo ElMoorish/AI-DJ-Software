@@ -3,7 +3,8 @@ Beat / downbeat tracking and musical-structure segmentation.
 
 Backends, in order of preference:
 
-* Beats:     Beat This! (CPJKU, GPU when VRAM allows, else CPU)
+* Beats:     Beat This! (CPJKU, GPU when VRAM allows, else CPU; the GPU is CUDA on
+             Windows/Linux and Metal (MPS) on Apple Silicon)
              → librosa beat tracker + accent-based downbeat phase (always available)
 * Sections:  MERT-v1-330M bar embeddings (opt-in, see below)
              → spectral bar features (MFCC + chroma + RMS), always available
@@ -16,6 +17,11 @@ VRAM safety: before any GPU work we read the free device memory
 covers its budget plus a safety margin; otherwise it runs on the CPU. A CUDA
 out-of-memory error during inference frees the cache and retries on the CPU.
 GPU work is serialised with a lock so concurrent analyses cannot stack up.
+
+Apple Silicon: the GPU is the Metal backend ("mps"). Its memory is the Mac's
+unified memory, so the budget is checked against what Metal lets this process
+use minus what it already holds. Any error on MPS (out of memory, an operator
+Metal lacks) retries on the CPU, so a Mac never does worse than CPU-only.
 
 MERT is opt-in (`AIDJ_ENABLE_MERT=1`) and loads from the local Hugging Face
 cache only. It needs `trust_remote_code` and is licensed CC BY-NC 4.0
@@ -61,30 +67,81 @@ def _noop(_stage: str, _pct: float) -> None:
 
 # ─── Device / readiness ─────────────────────────────────────────────
 
+def _apple_chip_name() -> str:
+    try:
+        import subprocess
+        out = subprocess.run(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
+                             capture_output=True, text=True, timeout=2).stdout.strip()
+        return f"{out} GPU (Metal)" if out else "Apple GPU (Metal)"
+    except Exception:
+        return "Apple GPU (Metal)"
+
+
+_mps_name: Optional[str] = None
+
+
+def _mps_memory_mb(torch) -> tuple[int, int]:
+    """(free, total) MiB Metal lets this process use. Unified memory: total is Metal's
+    recommended working set when torch reports it, else the Mac's physical memory."""
+    total = 0
+    try:
+        total = int(torch.mps.recommended_max_memory())    # newer torch only
+    except Exception:
+        pass
+    if total <= 0:
+        total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    used = 0
+    try:
+        used = int(torch.mps.driver_allocated_memory())
+    except Exception:
+        pass
+    return max(0, int((total - used) / 2**20)), int(total / 2**20)
+
+
 def gpu_info() -> dict:
-    """Torch / CUDA availability and current free VRAM."""
-    info = {"torch": None, "cuda": False, "device_name": None, "free_mb": 0, "total_mb": 0}
+    """Torch / GPU availability (CUDA, or Metal on Apple Silicon) and current free memory.
+
+    `cuda` and `mps` say which backend is usable; `backend` is the torch device name
+    ("cuda", "mps") or None for CPU only."""
+    global _mps_name
+    info = {"torch": None, "cuda": False, "mps": False, "backend": None,
+            "device_name": None, "free_mb": 0, "total_mb": 0}
     try:
         import torch
         info["torch"] = torch.__version__
-        if torch.cuda.is_available() and os.environ.get("AIDJ_FORCE_CPU") != "1":
+        if os.environ.get("AIDJ_FORCE_CPU") == "1":
+            return info
+        if torch.cuda.is_available():
             free, total = torch.cuda.mem_get_info()
-            info.update(cuda=True, device_name=torch.cuda.get_device_name(0),
+            info.update(cuda=True, backend="cuda", device_name=torch.cuda.get_device_name(0),
                         free_mb=int(free / 2**20), total_mb=int(total / 2**20))
+        elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+            if _mps_name is None:
+                _mps_name = _apple_chip_name()
+            free_mb, total_mb = _mps_memory_mb(torch)
+            info.update(mps=True, backend="mps", device_name=_mps_name, free_mb=free_mb, total_mb=total_mb)
     except Exception as e:  # torch missing or driver error
         info["error"] = str(e)
     return info
 
 
-def pick_device(min_free_mb: int, info: Optional[dict] = None) -> tuple[str, str]:
-    """Returns (device, reason). GPU only when free VRAM covers budget + margin."""
+def pick_device(min_free_mb: int, info: Optional[dict] = None, allow_mps: bool = True) -> tuple[str, str]:
+    """Returns (device, reason). GPU only when free memory covers budget + margin.
+
+    `allow_mps=False` keeps a model off the Apple GPU (one that has not been validated there)."""
     info = info if info is not None else gpu_info()
-    if not info.get("cuda"):
-        return "cpu", "CUDA unavailable"
+    if info.get("cuda"):
+        backend = "cuda"
+    elif info.get("mps"):
+        if not allow_mps:
+            return "cpu", "not validated on the Apple GPU"
+        backend = "mps"
+    else:
+        return "cpu", "no GPU available"
     need = min_free_mb + VRAM_SAFETY_MB
     if info["free_mb"] < need:
         return "cpu", f"low VRAM: {info['free_mb']} MiB free < {need} MiB needed"
-    return "cuda", f"{info['free_mb']} MiB free"
+    return backend, f"{info['free_mb']} MiB free"
 
 
 def _beat_this_ckpt_path() -> Optional[str]:
@@ -135,7 +192,7 @@ def models_status() -> dict:
     bt = beat_this_status()
     mert = mert_status()
     beat_dev, beat_why = pick_device(BEAT_THIS_MIN_FREE_MB, gpu)
-    mert_dev, mert_why = pick_device(MERT_MIN_FREE_MB, gpu)
+    mert_dev, mert_why = pick_device(MERT_MIN_FREE_MB, gpu, allow_mps=False)
     return {
         "gpu": gpu,
         "beat_this": {**bt, "device": beat_dev, "device_reason": beat_why},
@@ -526,13 +583,19 @@ def _drop_model(prefix: str, device: str) -> None:
         _model_cache.pop((prefix, device), None)
 
 
-def _empty_cuda_cache() -> None:
+def _empty_gpu_cache() -> None:
+    """Returns cached GPU memory to the system (CUDA, or Metal on Apple Silicon)."""
     try:
         import torch
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+        elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+            torch.mps.empty_cache()
     except Exception:
         pass
+
+
+_empty_cuda_cache = _empty_gpu_cache  # former name
 
 
 def _is_oom(e: BaseException) -> bool:
@@ -548,13 +611,13 @@ def track_beats(y: np.ndarray, sr: int, progress: Progress = _noop) -> dict:
     if beat_this_status()["installed"] and os.environ.get("AIDJ_DISABLE_BEAT_THIS") != "1":
         device, why = pick_device(BEAT_THIS_MIN_FREE_MB)
         notes.append(f"beat_this device={device} ({why})")
-        for attempt in (device, "cpu") if device == "cuda" else ("cpu",):
+        for attempt in (device, "cpu") if device != "cpu" else ("cpu",):
             try:
                 progress("beats", 15)
-                if attempt == "cuda":
+                if attempt != "cpu":
                     with _gpu_lock:
-                        b, d = _beat_this_model("cuda")(y, sr)
-                    _empty_cuda_cache()
+                        b, d = _beat_this_model(attempt)(y, sr)
+                    _empty_gpu_cache()
                 else:
                     b, d = _beat_this_model("cpu")(y, sr)
                 raw = np.asarray(b, float)
@@ -568,7 +631,13 @@ def track_beats(y: np.ndarray, sr: int, progress: Progress = _noop) -> dict:
                 if attempt == "cuda" and _is_oom(e):
                     notes.append("CUDA out of memory: retried on CPU")
                     _drop_model("beat_this", "cuda")
-                    _empty_cuda_cache()
+                    _empty_gpu_cache()
+                    continue
+                if attempt == "mps":
+                    # Out of memory or an operator Metal lacks: the CPU gives the same result.
+                    notes.append(f"Apple GPU (MPS) failed ({'out of memory' if _is_oom(e) else e}): retried on CPU")
+                    _drop_model("beat_this", "mps")
+                    _empty_gpu_cache()
                     continue
                 notes.append(f"beat_this failed on {attempt}: {e}")
                 break
@@ -689,7 +758,7 @@ def _mert_bar_features(y: np.ndarray, sr: int, edges: np.ndarray, progress: Prog
         import torch
         import soxr
         from transformers import AutoModel
-        device, _ = pick_device(MERT_MIN_FREE_MB)
+        device, _ = pick_device(MERT_MIN_FREE_MB, allow_mps=False)
         key = ("mert", device)
         with _model_lock:
             if key not in _model_cache:
@@ -710,7 +779,7 @@ def _mert_bar_features(y: np.ndarray, sr: int, edges: np.ndarray, progress: Prog
                 # Middle layers carry the most structural information.
                 frames.append(torch.stack(hs[6:13]).mean(0)[0].float().cpu().numpy())
                 progress("structure", 60 + 25 * min(1.0, (i + chunk) / len(y24)))
-        _empty_cuda_cache()
+        _empty_gpu_cache()
         E = np.concatenate(frames)                 # (T, 1024) at 75 Hz
         fps = 75.0
         idx = np.append((edges * fps).astype(int), len(E))
@@ -720,7 +789,7 @@ def _mert_bar_features(y: np.ndarray, sr: int, edges: np.ndarray, progress: Prog
     except Exception as e:
         if _is_oom(e):
             _drop_model("mert", "cuda")
-            _empty_cuda_cache()
+            _empty_gpu_cache()
         print(f"[structure] MERT unavailable, using spectral features: {e}")
         return None
 

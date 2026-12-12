@@ -75,7 +75,7 @@ const MODEL_NAMES: Record<string, { label: string; description: string }> = {
 interface StructureModelStatus {
   online: boolean;
   error?: string;
-  gpu?: { torch: string | null; cuda: boolean; device_name: string | null; free_mb: number; total_mb: number };
+  gpu?: { torch: string | null; cuda: boolean; mps?: boolean; device_name: string | null; free_mb: number; total_mb: number };
   beat_this?: { installed: boolean; weights_cached: boolean; checkpoint: string; device: string; device_reason: string; min_free_vram_mb: number };
   mert?: { enabled: boolean; weights_cached: boolean; license: string; device: string; device_reason: string; min_free_vram_mb: number };
   active?: { beats: string; structure: string };
@@ -113,6 +113,8 @@ const StructureEngineSection: React.FC = () => {
 
   const gpu = st?.gpu;
   const usedPct = gpu && gpu.total_mb ? Math.round(100 * (1 - gpu.free_mb / gpu.total_mb)) : 0;
+  // CUDA (Windows/Linux) or Metal on Apple Silicon, where the GPU shares the Mac's memory.
+  const hasGpu = !!(gpu?.cuda || gpu?.mps);
   const bt = st?.beat_this;
   const mert = st?.mert;
 
@@ -133,7 +135,10 @@ const StructureEngineSection: React.FC = () => {
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div style={{ padding: '10px 14px', borderRadius: 8, background: 'rgba(255,255,255,0.02)', border: '1px solid rgba(255,255,255,0.06)' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, fontWeight: 600, color: 'var(--text-primary)' }}>
-                <span>{gpu?.cuda ? gpu.device_name : 'CPU only'}</span>
+                <span>{hasGpu ? gpu!.device_name : 'CPU only'}</span>
+                {gpu?.mps && <span style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: 11, color: 'var(--text-secondary)' }}>
+                  {(gpu.total_mb / 1024).toFixed(0)} GiB unified memory
+                </span>}
                 {gpu?.cuda && <span style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: 11, color: 'var(--text-secondary)' }}>
                   {(gpu.free_mb / 1024).toFixed(1)} / {(gpu.total_mb / 1024).toFixed(1)} GiB free
                 </span>}
@@ -142,9 +147,13 @@ const StructureEngineSection: React.FC = () => {
                 <div style={{ marginTop: 8, height: 6, background: 'rgba(255,255,255,0.06)', borderRadius: 3, overflow: 'hidden' }} title={`${usedPct}% of VRAM in use`}>
                   <div style={{ width: `${usedPct}%`, height: '100%', background: usedPct > 85 ? '#ff4f6a' : usedPct > 65 ? '#ffd740' : '#00e676' }} />
                 </div>
+              ) : gpu?.mps ? (
+                <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
+                  Apple GPU (Metal): it shares the Mac's memory, so there is no separate VRAM to fill.
+                </div>
               ) : (
                 <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
-                  {gpu?.torch ? `PyTorch ${gpu.torch} without CUDA: analysis runs on the CPU.` : 'PyTorch not found: neural models are unavailable.'}
+                  {gpu?.torch ? `PyTorch ${gpu.torch} without a GPU it can use: analysis runs on the CPU.` : 'PyTorch not found: neural models are unavailable.'}
                 </div>
               )}
             </div>
@@ -152,20 +161,20 @@ const StructureEngineSection: React.FC = () => {
               title="Beat This! — beats & downbeats"
               detail={!bt?.installed ? 'Not installed: using the librosa beat tracker'
                 : `${bt.weights_cached ? `Checkpoint '${bt.checkpoint}' cached` : `Checkpoint '${bt.checkpoint}' downloads (~77 MB) on first analysis`} · runs on ${bt.device.toUpperCase()} (${bt.device_reason}; needs ${bt.min_free_vram_mb} MiB)`}
-              state={!bt?.installed ? 'off' : bt.device === 'cuda' ? 'ok' : 'warn'}
-              badge={!bt?.installed ? 'Fallback' : bt.device === 'cuda' ? 'GPU' : 'CPU'}
+              state={!bt?.installed ? 'off' : bt.device !== 'cpu' ? 'ok' : 'warn'}
+              badge={!bt?.installed ? 'Fallback' : bt.device !== 'cpu' ? 'GPU' : 'CPU'}
             />
             <StatusRow
               title="MERT-v1-330M — section features"
               detail={!mert?.enabled ? `Off: spectral self-similarity segmentation is used. Opt in with AIDJ_ENABLE_MERT=1 (1.3 GB, ${mert?.license ?? 'non-commercial licence'})`
                 : !mert.weights_cached ? 'Enabled but not in the Hugging Face cache: spectral segmentation is used'
                   : `Ready on ${mert.device.toUpperCase()} (${mert.device_reason}; needs ${mert.min_free_vram_mb} MiB) · ${mert.license}`}
-              state={mert?.enabled && mert.weights_cached ? (mert.device === 'cuda' ? 'ok' : 'warn') : 'off'}
+              state={mert?.enabled && mert.weights_cached ? (mert.device !== 'cpu' ? 'ok' : 'warn') : 'off'}
               badge={mert?.enabled && mert.weights_cached ? mert.device.toUpperCase() : 'Spectral'}
             />
             <div style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.6 }}>
               Active: beats via <b>{st.active?.beats}</b>, sections via <b>{st.active?.structure}</b>.
-              Models only use the GPU when enough VRAM is free; out-of-memory errors retry on the CPU.
+              Models only use the GPU when enough memory is free; out-of-memory errors retry on the CPU.
             </div>
           </div>
         )}

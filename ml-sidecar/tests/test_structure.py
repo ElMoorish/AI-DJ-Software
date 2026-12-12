@@ -86,6 +86,106 @@ def test_oom_on_gpu_retries_on_cpu(monkeypatch):
     assert out["bpm"] == pytest.approx(120.0, abs=0.01)
 
 
+def test_pick_device_uses_the_apple_gpu_when_there_is_no_cuda():
+    apple = {"cuda": False, "mps": True, "free_mb": 30000, "total_mb": 32768}
+    assert structure.pick_device(1200, apple)[0] == "mps"
+    # Same memory budget as CUDA: Metal's memory is the Mac's unified memory.
+    dev, why = structure.pick_device(1200, {"cuda": False, "mps": True, "free_mb": 900, "total_mb": 8192})
+    assert dev == "cpu" and "low VRAM" in why
+    # A model that is not validated on the Apple GPU stays on the CPU.
+    dev, why = structure.pick_device(1200, apple, allow_mps=False)
+    assert dev == "cpu" and "Apple GPU" in why
+    # CUDA still wins where both are reported, and allow_mps does not affect it.
+    both = {"cuda": True, "mps": True, "free_mb": 6000, "total_mb": 8000}
+    assert structure.pick_device(1200, both, allow_mps=False)[0] == "cuda"
+    assert structure.pick_device(1200, {"cuda": False, "mps": False})[0] == "cpu"
+
+
+def test_any_error_on_the_apple_gpu_retries_on_cpu(monkeypatch):
+    """Not only out of memory: an operator Metal lacks must not drop to the librosa tracker."""
+    calls, dropped = [], []
+
+    class Fake:
+        def __init__(self, device):
+            self.device = device
+
+        def __call__(self, y, sr):
+            calls.append(self.device)
+            if self.device == "mps":
+                raise NotImplementedError("The operator 'aten::_fft_r2c' is not currently implemented for the MPS device.")
+            beats = np.arange(0, 30, 0.5)
+            return beats, beats[::4]
+
+    monkeypatch.setattr(structure, "beat_this_status", lambda: {"installed": True})
+    monkeypatch.setattr(structure, "pick_device", lambda *_a, **_k: ("mps", "test"))
+    monkeypatch.setattr(structure, "_beat_this_model", lambda device: Fake(device))
+    monkeypatch.setattr(structure, "_drop_model", lambda prefix, device: dropped.append((prefix, device)))
+    monkeypatch.delenv("AIDJ_DISABLE_BEAT_THIS", raising=False)
+    out = structure.track_beats(np.zeros(SR * 30, np.float32), SR)
+    assert calls == ["mps", "cpu"]
+    assert dropped == [("beat_this", "mps")]
+    assert out["backend"] == "beat_this" and out["device"] == "cpu"
+    assert any("retried on CPU" in n for n in out["notes"])
+    assert out["bpm"] == pytest.approx(120.0, abs=0.01)
+
+
+def test_apple_gpu_result_is_reported_as_mps(monkeypatch):
+    class Fake:
+        def __call__(self, y, sr):
+            beats = np.arange(0, 30, 0.5)
+            return beats, beats[::4]
+
+    seen = []
+    monkeypatch.setattr(structure, "beat_this_status", lambda: {"installed": True})
+    monkeypatch.setattr(structure, "pick_device", lambda *_a, **_k: ("mps", "test"))
+    monkeypatch.setattr(structure, "_beat_this_model", lambda device: (seen.append(device), Fake())[1])
+    monkeypatch.delenv("AIDJ_DISABLE_BEAT_THIS", raising=False)
+    out = structure.track_beats(np.zeros(SR * 30, np.float32), SR)
+    assert seen == ["mps"]
+    assert out["backend"] == "beat_this" and out["device"] == "mps"
+
+
+def test_force_cpu_hides_every_gpu(monkeypatch):
+    monkeypatch.setenv("AIDJ_FORCE_CPU", "1")
+    info = structure.gpu_info()
+    assert info["cuda"] is False and info["mps"] is False and info["backend"] is None
+    assert structure.pick_device(1200, info)[0] == "cpu"
+
+
+def test_gpu_info_names_one_backend(monkeypatch):
+    monkeypatch.delenv("AIDJ_FORCE_CPU", raising=False)
+    info = structure.gpu_info()
+    assert {"torch", "cuda", "mps", "backend", "device_name", "free_mb", "total_mb"} <= set(info)
+    assert not (info["cuda"] and info["mps"])
+    assert info["backend"] == ("cuda" if info["cuda"] else "mps" if info["mps"] else None)
+    if info["backend"]:
+        assert info["device_name"] and 0 < info["free_mb"] <= info["total_mb"]
+
+
+def _apple_gpu_ready() -> bool:
+    # Hosted CI Macs expose a virtual GPU that Metal cannot use reliably: real hardware only.
+    if os.environ.get("CI"):
+        return False
+    try:
+        import torch
+        return torch.backends.mps.is_available() and structure._beat_this_ckpt_path() is not None \
+            and structure.beat_this_status()["installed"]
+    except Exception:
+        return False
+
+
+@pytest.mark.skipif(not _apple_gpu_ready(), reason="needs a real Apple GPU (not CI), Beat This! and its cached checkpoint")
+def test_beat_this_on_the_apple_gpu_matches_the_cpu():
+    """The real model on Metal against the CPU: same beats, to the model's 20 ms frame."""
+    y, _downbeats, _ = synth(bpm=124.0)
+    cpu_b, cpu_d = structure._beat_this_model("cpu")(y, SR)
+    gpu_b, gpu_d = structure._beat_this_model("mps")(y, SR)
+    assert len(cpu_b) > 100
+    assert len(gpu_b) == len(cpu_b) and len(gpu_d) == len(cpu_d)
+    assert np.max(np.abs(np.asarray(gpu_b) - np.asarray(cpu_b))) <= 0.02
+    assert np.max(np.abs(np.asarray(gpu_d) - np.asarray(cpu_d))) <= 0.02
+
+
 def test_status_reports_all_backends():
     st = structure.models_status()
     assert set(st) == {"gpu", "beat_this", "mert", "active"}

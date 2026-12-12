@@ -8,7 +8,7 @@
 
 [![Latest release](https://img.shields.io/github/v/release/ElMoorish/AI-DJ-Software?style=flat-square&color=6c63ff)](https://github.com/ElMoorish/AI-DJ-Software/releases/latest)
 [![Release build](https://img.shields.io/github/actions/workflow/status/ElMoorish/AI-DJ-Software/build.yml?style=flat-square&label=build)](https://github.com/ElMoorish/AI-DJ-Software/actions/workflows/build.yml)
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-0078d4?style=flat-square)](#-download)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64%20%C2%B7%20macOS%20Apple%20Silicon-0078d4?style=flat-square)](#-download)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue?style=flat-square)](./LICENSE)
 
 [Download](#-download) · [Features](#-features) · [How a mix is made](#-how-a-mix-is-made) · [Results](#-measured-results) · [Build from source](#-build-from-source) · [Docs](#-documentation)
@@ -38,6 +38,20 @@ Get **`AI DJ Setup <version>.exe`** from the [latest release](https://github.com
 | **GPU** | Not required. The release uses the CPU build of PyTorch. |
 
 > **Windows SmartScreen:** the installer is not code-signed yet, so Windows may show "Windows protected your PC". Click **More info → Run anyway**.
+
+### macOS (Apple Silicon)
+
+Get **`AI DJ-<version>-arm64.dmg`** from the same release, open it and drag **AI DJ** to Applications.
+
+| | |
+|---|---|
+| **System** | A Mac with Apple Silicon (M1 or later), macOS 14 or later |
+| **Included** | The same as on Windows: the app, the Python analysis engine, FFmpeg with Rubber Band, and the Demucs vocal model |
+| **GPU** | The Apple GPU (Metal) is used automatically for beat tracking and vocal separation. Settings shows which device each model runs on. |
+
+> **Gatekeeper:** the app is not signed with an Apple Developer ID or notarized yet, so macOS refuses to open a downloaded copy at first. Open it once, then go to **System Settings → Privacy & Security** and click **Open Anyway**. In Terminal the same is `xattr -dr com.apple.quarantine "/Applications/AI DJ.app"`.
+>
+> **Keychain:** after you replace the app with a newer unsigned build, macOS asks once whether AI DJ may use its own keychain entry (`AI-DJ`). Choose **Always Allow**; the app window opens after you answer.
 
 ## ✨ Features
 
@@ -115,13 +129,13 @@ Method and every run: [MIX_GENERATION.md § Verification](docs/MIX_GENERATION.md
 |---|---|
 | Desktop app | Electron 30, React 18, TypeScript, Vite, Zustand, Tailwind CSS |
 | Data | SQLite (better-sqlite3, WAL mode) |
-| Analysis engine | Python 3.11, FastAPI, PyTorch, Demucs, Beat This!, librosa, ONNX Runtime, packaged with PyInstaller |
+| Analysis engine | Python 3.11, FastAPI, PyTorch (CUDA, or Metal on Apple Silicon), Demucs, Beat This!, librosa, ONNX Runtime, packaged with PyInstaller |
 | Audio | Web Audio API (live decks); FFmpeg and Rubber Band (rendering, tags) |
-| Release | electron-builder (NSIS installer), GitHub Actions |
+| Release | electron-builder (NSIS installer on Windows, disk image on macOS), GitHub Actions |
 
 ## 🧑‍💻 Build from source
 
-**Prerequisites:** Node.js 20, Python 3.11, and Git. An NVIDIA GPU speeds up analysis and Demucs but is optional.
+**Prerequisites:** Node.js 20, Python 3.11, and Git. A GPU speeds up analysis and Demucs but is optional: NVIDIA (CUDA) on Windows, the built-in Apple GPU (Metal) on an Apple Silicon Mac. The steps below are for Windows; for a Mac see [Building on macOS](#building-on-macos-apple-silicon).
 
 ```bash
 git clone https://github.com/ElMoorish/AI-DJ-Software.git
@@ -161,12 +175,47 @@ npm run build:sidecar   # bundles the analysis engine and model weights with PyI
 npm run dist:win        # builds release/AI DJ Setup <version>.exe
 ```
 
-Pushing a tag such as `v1.0.1` runs the [Release workflow](.github/workflows/build.yml), which builds the engine, runs the tests, and publishes the installer to GitHub Releases.
+Pushing a tag such as `v1.0.1` runs the [Release workflow](.github/workflows/build.yml), which builds the engine, runs the tests, and publishes the Windows installer and the macOS disk image to GitHub Releases.
+
+### Building on macOS (Apple Silicon)
+
+Prerequisites: Node.js 20, Python 3.11, Xcode's command line tools and [Homebrew](https://brew.sh).
+
+```bash
+git clone https://github.com/ElMoorish/AI-DJ-Software.git
+cd AI-DJ-Software
+npm ci --legacy-peer-deps
+npx electron-builder install-app-deps        # builds the native modules for Electron
+
+# Analysis engine. The PyPI PyTorch for macOS has the Metal (MPS) GPU backend built in.
+python3.11 -m venv ml-sidecar/venv
+source ml-sidecar/venv/bin/activate
+pip install -r ml-sidecar/requirements-release.txt
+pip install --no-deps https://github.com/CPJKU/beat_this/archive/main.zip
+
+# FFmpeg with Rubber Band and LAME, built from the pinned source into vendor/ffmpeg/ (about 2 minutes).
+brew install pkgconf rubberband lame mpg123
+npm run ffmpeg:build:mac
+
+npm run electron:dev
+```
+
+The app starts the engine with `ml-sidecar/venv/bin/python` when that venv exists (or set `AIDJ_PYTHON`). **Settings → Beat & Structure Analysis** shows the Apple GPU and which models run on it. Set `AIDJ_FORCE_CPU=1` to keep everything on the CPU.
+
+To build the disk image, in the same terminal:
+
+```bash
+npm run build:sidecar   # bundles the analysis engine and model weights with PyInstaller
+npm run dist:mac        # builds release/AI DJ-<version>-arm64.dmg
+```
+
+How the Apple GPU is used, and what was measured: [ANALYSIS_AND_CUES.md § Apple Silicon](docs/ANALYSIS_AND_CUES.md#apple-silicon-metal).
 
 ### Tests
 
 ```bash
 npx vitest run tests/audio
+python -m pytest ml-sidecar/tests -q     # the analysis engine (in its venv, with pytest installed)
 ```
 
 ### Optional: genre classifier models
