@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { bodyBars, buildSet, chooseTempo, gridTier, keyScore, orderSet, orderScore, sameSong, SetCandidate } from '../../src-electron/playlist/setBuilder';
+import { bodyBars, buildSet, chooseTempo, gridTier, keyScore, orderSet, orderScore, sameSong, SetCandidate, genreShortfallMessage } from '../../src-electron/playlist/setBuilder';
 
 const locked = { lock: 'kick' as const, regular: true, sharpness: 2.6 };
 let n = 0;
@@ -131,5 +131,21 @@ describe('set builder', () => {
     expect(() => buildSet([cand({}), cand({ bpm: 0 })], { durationMs: 60_000 })).toThrow(/Only 1 tracks/);
     const few = buildSet([cand({}), cand({}), cand({})], { durationMs: 60 * 60_000 });
     expect(few.notes.join(' ')).toMatch(/Only 3 tracks fit/);
+  });
+});
+
+describe('genre shortfall message', () => {
+  it('tells a library without genres to leave Genre empty', () => {
+    const m = genreShortfallMessage(0, ['test'], false);
+    expect(m).toContain('Only 0 analysed tracks match the genre "test"');
+    expect(m).toContain('This library has no genres');
+    expect(m).toContain('Leave Genre empty');
+  });
+
+  it('points to another genre when the library has some', () => {
+    const m = genreShortfallMessage(1, ['techno', 'house'], true);
+    expect(m).toContain('Only 1 analysed track match the genre "techno", "house"');
+    expect(m).toContain('Any genre');
+    expect(m).not.toContain('has no genres');
   });
 });

@@ -887,13 +887,36 @@ def detect_sections(y: np.ndarray, sr: int, beats_ms: list, downbeats_ms: list,
 
 # ─── End-to-end + jobs ──────────────────────────────────────────────
 
+# Longest file that gets beat/section analysis. A multi-hour recording (a recorded set) needs
+# gigabytes of RAM and tens of minutes here, and holds the single analysis slot the whole time.
+MAX_ANALYSIS_MINUTES = float(os.environ.get("AIDJ_MAX_ANALYSIS_MINUTES", "30"))
+
+
+def _too_long(duration_s: float) -> Optional[str]:
+    if duration_s > MAX_ANALYSIS_MINUTES * 60:
+        return (f"Too long for beat analysis: {duration_s / 60:.0f} min "
+                f"(limit {MAX_ANALYSIS_MINUTES:g} min)")
+    return None
+
+
 def analyze_file(file_path: str, progress: Progress = _noop) -> dict:
     import librosa
     t0 = time.time()
     progress("loading", 2)
+    # Read the length from the header first so a long file is refused before it is decoded.
+    try:
+        header_s = float(librosa.get_duration(path=file_path))
+    except Exception:
+        header_s = 0.0  # unreadable header: the decode below reports the real problem
+    msg = _too_long(header_s)
+    if msg:
+        raise ValueError(msg)
     y, sr = librosa.load(file_path, sr=ANALYSIS_SR, mono=True)
     if len(y) < sr:
         raise ValueError("Audio is shorter than one second")
+    msg = _too_long(len(y) / sr)
+    if msg:
+        raise ValueError(msg)
     progress("loading", 10)
     beats = track_beats(y, sr, progress)
     progress("beats", 55)

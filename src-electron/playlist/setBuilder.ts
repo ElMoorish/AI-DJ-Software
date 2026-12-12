@@ -410,3 +410,15 @@ export function buildSet(all: SetCandidate[], req: SetRequest): SetResult {
   if (clashes) notes.push(`${clashes} transition(s) between incompatible keys: no compatible track was available`);
   return { tracks: bestSeq, tempo, window, notes };
 }
+
+/**
+ * Why a genre filter left too few tracks, and what to do about it. Genres come from folder names,
+ * so a library without genre folders has none and every genre request comes back empty.
+ */
+export function genreShortfallMessage(found: number, requested: string[], libraryHasGenres: boolean): string {
+  const asked = requested.map(g => `"${g}"`).join(', ');
+  const hint = libraryHasGenres
+    ? 'Pick another genre, or choose "Any genre" to build the mix from the whole library.'
+    : 'This library has no genres (they are read from folder names such as House or Techno). Leave Genre empty to build the mix from all tracks.';
+  return `Only ${found} analysed track${found === 1 ? '' : 's'} match the genre ${asked}; a mix needs at least 3. ${hint}`;
+}

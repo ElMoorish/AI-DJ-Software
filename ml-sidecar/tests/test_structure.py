@@ -266,6 +266,57 @@ def test_analyze_file_end_to_end(tmp_path, monkeypatch):
     assert pcts == sorted(pcts)
 
 
+def test_a_file_over_the_length_limit_is_refused_before_it_is_decoded(tmp_path, monkeypatch):
+    """A recorded set must not hold the single analysis slot: refuse it from the header alone."""
+    sf = pytest.importorskip("soundfile")
+    import librosa
+    monkeypatch.setattr(structure, "MAX_ANALYSIS_MINUTES", 0.05)  # 3 s
+    p = tmp_path / "long.wav"
+    sf.write(str(p), np.zeros(SR * 5, dtype=np.float32), SR)
+
+    def no_decode(*a, **k):
+        raise AssertionError("the file was decoded")
+    monkeypatch.setattr(librosa, "load", no_decode)
+    with pytest.raises(ValueError, match="Too long for beat analysis"):
+        structure.analyze_file(str(p))
+
+
+def test_the_length_limit_also_holds_when_the_header_cannot_be_read(tmp_path, monkeypatch):
+    sf = pytest.importorskip("soundfile")
+    import librosa
+    monkeypatch.setattr(structure, "MAX_ANALYSIS_MINUTES", 0.05)
+    p = tmp_path / "long.wav"
+    sf.write(str(p), np.zeros(SR * 5, dtype=np.float32), SR)
+
+    def broken(*a, **k):
+        raise RuntimeError("no header")
+    monkeypatch.setattr(librosa, "get_duration", broken)
+    with pytest.raises(ValueError, match="Too long for beat analysis"):
+        structure.analyze_file(str(p))
+
+
+def test_the_default_length_limit_is_thirty_minutes():
+    assert structure._too_long(30 * 60) is None
+    assert "31 min" in structure._too_long(31 * 60)
+
+
+def test_a_too_long_file_fails_its_job_and_frees_the_slot(tmp_path, monkeypatch):
+    sf = pytest.importorskip("soundfile")
+    import time
+    monkeypatch.setattr(structure, "MAX_ANALYSIS_MINUTES", 0.05)
+    p = tmp_path / "long.wav"
+    sf.write(str(p), np.zeros(SR * 5, dtype=np.float32), SR)
+    job = structure.start_job(str(p))
+    for _ in range(100):
+        j = structure.get_job(job)
+        if j["status"] in ("done", "error"):
+            break
+        time.sleep(0.05)
+    assert j["status"] == "error" and "Too long" in j["error"]
+    assert structure._analysis_slot.acquire(timeout=1)
+    structure._analysis_slot.release()
+
+
 def test_job_api_reports_errors(tmp_path):
     job = structure.start_job(str(tmp_path / "missing.wav"))
     import time

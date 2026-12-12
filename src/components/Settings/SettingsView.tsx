@@ -189,11 +189,13 @@ const ModelStatusSection: React.FC = () => {
   const [dlProgress, setDlProgress] = useState<{ model?: string; percent?: number; error?: string }>({});
   const [dlError, setDlError] = useState('');
   const [loaded, setLoaded] = useState(false);
+  // A release build has no model check (it ships no Python): the classifier models are not included.
+  const [included, setIncluded] = useState(true);
   const timeoutRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const refreshStatus = () =>
     ipc.invoke('models:check-status')
-      .then((s: Record<string, string>) => { setStatuses(s ?? {}); setLoaded(true); })
+      .then((s: Record<string, string> | null) => { setIncluded(s !== null); setStatuses(s ?? {}); setLoaded(true); })
       .catch(() => setLoaded(true));
 
   useEffect(() => {
@@ -252,6 +254,13 @@ const ModelStatusSection: React.FC = () => {
       <Card>
         {!loaded ? (
           <div style={{ fontSize: 13, color: 'var(--text-muted)' }} className="animate-pulse-glow">Checking model status…</div>
+        ) : !included ? (
+          <StatusRow
+            title="Classifier models are not part of this release"
+            detail="Genre is read from your folder names; mood and similarity use built-in estimates. Beat tracking and vocal separation do not use these models."
+            state="off"
+            badge="Built-in"
+          />
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             {Object.entries(MODEL_NAMES).map(([key, info]) => {

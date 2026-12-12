@@ -21,6 +21,14 @@ renderer     ──► 8 pads per deck, progress bar, waveform markers; jumps go
 | IPC | `cues:get`, `cues:set`, `cues:delete`, `cues:analyze`, `models:structure-status`; events `cues:progress`, `cues:updated` |
 | Pads hook, pad UI, Settings card | `src/audio/useHotCues.ts`, `MixerBar.tsx`, `SettingsView.tsx` |
 
+### Length limit
+
+Files longer than 30 minutes (recorded sets) are refused with "Too long for beat analysis" before
+they are decoded. The analysis loads the whole track and only one job runs at a time, so a
+three-hour recording took gigabytes of RAM and held up every other track past the app's 10-minute
+job timeout. `AIDJ_MAX_ANALYSIS_MINUTES` changes the limit. Files that cannot be analysed are tried
+once per queue run and do not stop the rest of the queue.
+
 ## Beats and tempo
 
 - **Beat This!** (CPJKU, `final0` checkpoint). It's installed with

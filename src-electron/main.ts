@@ -744,7 +744,13 @@ function registerIpcHandlers(win: BrowserWindow) {
   const mlSidecarDir = findMlSidecarDir();
   const pyExe = process.platform === 'win32' ? 'python' : (process.env.AIDJ_PYTHON || 'python3');
 
+  // bootstrap.py is a development tool and is not part of a packaged app (which ships the sidecar
+  // as a binary, without Python). There the classifier models are simply not included: report that
+  // rather than a failed check that the UI would show as four missing models.
+  const bootstrapAvailable = () => fs.existsSync(path.join(mlSidecarDir, 'bootstrap.py'));
+
   ipcMain.handle('models:check-status', async () => {
+    if (!bootstrapAvailable()) return null;
     console.log(`[IPC] Checking model status in: ${mlSidecarDir}`);
     return new Promise<Record<string, string>>((resolve) => {
       const proc = spawn(pyExe, ['bootstrap.py', '--check'], {
@@ -776,6 +782,7 @@ function registerIpcHandlers(win: BrowserWindow) {
   });
 
   ipcMain.handle('models:bootstrap', async () => {
+    if (!bootstrapAvailable()) throw new Error('Model setup is a development tool and is not part of this build.');
     console.log(`[IPC] Starting model bootstrap in: ${mlSidecarDir}`);
     const proc = spawn(pyExe, ['bootstrap.py'], {
       cwd: mlSidecarDir,
@@ -922,8 +929,8 @@ function createWindow() {
     console.log(`[FRONTEND CONSOLE] ${message} (line ${line} in ${sourceId})`);
   });
 
-  // Open dev tools for debugging
-  mainWindow.webContents.openDevTools();
+  // Developer tools: in development, or in a packaged app started with AIDJ_DEVTOOLS=1.
+  if (!app.isPackaged || process.env.AIDJ_DEVTOOLS === '1') mainWindow.webContents.openDevTools();
 
   registerIpcHandlers(mainWindow);
 }
