@@ -67,12 +67,13 @@ export class StructureAnalyzer {
 
   /** Analyses every analysed track that has no structure yet (startup catch-up). */
   async runQueue(): Promise<void> {
+    // Files that cannot be analysed (too long, too short, unreadable) stay "missing". Remember them
+    // for this run so a batch made only of those does not end the queue before the rest is reached.
+    const failed = new Set<string>();
     for (; ;) {
-      const ids = await this.cues.tracksMissingStructure(10);
+      const ids = (await this.cues.tracksMissingStructure(10 + failed.size)).filter(id => !failed.has(id));
       if (ids.length === 0) return;
-      let progressed = false;
-      for (const id of ids) if (await this.analyze(id)) progressed = true;
-      if (!progressed) return; // every one failed: stop rather than spin
+      for (const id of ids) if (!(await this.analyze(id))) failed.add(id);
     }
   }
 

@@ -93,9 +93,13 @@ async function initBackend() {
     // Development: explicitly target Python 3.11 where the huge ML packages (Torch/ONNX) are installed.
     // relying on 'python' in spawn causes it to hit Python 3.13 or WindowsApps proxies.
     // AIDJ_PYTHON overrides it (any machine); otherwise the original dev path, then python on PATH.
+    // macOS/Linux: the venv from the README (ml-sidecar/venv) when it exists, else python3 on PATH.
     const devPython = 'C:\\Users\\aitsi\\AppData\\Local\\Programs\\Python\\Python311\\python.exe';
+    const venvPython = path.join(app.getAppPath(), 'ml-sidecar', 'venv', 'bin', 'python');
     sidecarCmd = process.env.AIDJ_PYTHON
-      || (process.platform === 'win32' ? (fs.existsSync(devPython) ? devPython : 'python') : 'python3');
+      || (process.platform === 'win32'
+        ? (fs.existsSync(devPython) ? devPython : 'python')
+        : (fs.existsSync(venvPython) ? venvPython : 'python3'));
     sidecarArgs = [path.join(app.getAppPath(), 'ml-sidecar', 'main.py')];
     console.log(`[AI DJ] Starting ML sidecar (dev): ${sidecarCmd} ${sidecarArgs[0]}`);
   }
@@ -738,9 +742,15 @@ function registerIpcHandlers(win: BrowserWindow) {
   };
 
   const mlSidecarDir = findMlSidecarDir();
-  const pyExe = process.platform === 'win32' ? 'python' : 'python3';
+  const pyExe = process.platform === 'win32' ? 'python' : (process.env.AIDJ_PYTHON || 'python3');
+
+  // bootstrap.py is a development tool and is not part of a packaged app (which ships the sidecar
+  // as a binary, without Python). There the classifier models are simply not included: report that
+  // rather than a failed check that the UI would show as four missing models.
+  const bootstrapAvailable = () => fs.existsSync(path.join(mlSidecarDir, 'bootstrap.py'));
 
   ipcMain.handle('models:check-status', async () => {
+    if (!bootstrapAvailable()) return null;
     console.log(`[IPC] Checking model status in: ${mlSidecarDir}`);
     return new Promise<Record<string, string>>((resolve) => {
       const proc = spawn(pyExe, ['bootstrap.py', '--check'], {
@@ -772,6 +782,7 @@ function registerIpcHandlers(win: BrowserWindow) {
   });
 
   ipcMain.handle('models:bootstrap', async () => {
+    if (!bootstrapAvailable()) throw new Error('Model setup is a development tool and is not part of this build.');
     console.log(`[IPC] Starting model bootstrap in: ${mlSidecarDir}`);
     const proc = spawn(pyExe, ['bootstrap.py'], {
       cwd: mlSidecarDir,
@@ -918,8 +929,8 @@ function createWindow() {
     console.log(`[FRONTEND CONSOLE] ${message} (line ${line} in ${sourceId})`);
   });
 
-  // Open dev tools for debugging
-  mainWindow.webContents.openDevTools();
+  // Developer tools: in development, or in a packaged app started with AIDJ_DEVTOOLS=1.
+  if (!app.isPackaged || process.env.AIDJ_DEVTOOLS === '1') mainWindow.webContents.openDevTools();
 
   registerIpcHandlers(mainWindow);
 }
@@ -938,11 +949,12 @@ app.whenReady().then(async () => {
   });
 });
 
+// Quit on every platform, macOS included: the IPC handlers are registered once for the one
+// window (registerIpcHandlers), so the app cannot reopen a window from the Dock, and the
+// sidecar must not keep running (and holding its models) with no window.
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    if (sidecarProcess) sidecarProcess.kill('SIGTERM');
-    app.quit();
-  }
+  if (sidecarProcess) sidecarProcess.kill('SIGTERM');
+  app.quit();
 });
 
 app.on('quit', () => {

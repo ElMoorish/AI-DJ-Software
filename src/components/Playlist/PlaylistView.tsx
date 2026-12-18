@@ -106,7 +106,7 @@ const GenerateModal: React.FC<GenerateModalProps> = ({ onGenerate, onClose, isGe
     onGenerate({
       name,
       duration_minutes: duration,
-      genres: genres.split(',').map(g => g.trim()).filter(Boolean),
+      genres: genreOptions.length > 0 ? genres.split(',').map(g => g.trim()).filter(Boolean) : [],
       mood_arc: moodArc,
       preview_mode: previewMode,
       max_segment_ms: previewMode ? maxSeg * 1000 : undefined,
@@ -159,28 +159,27 @@ const GenerateModal: React.FC<GenerateModalProps> = ({ onGenerate, onClose, isGe
           {/* Genres */}
           <div>
             <label style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.1em', color: 'var(--text-muted)', display: 'block', marginBottom: 6 }}>Genre</label>
-            {genreOptions.length > 0 ? (
-              <select
-                id="generate-genre"
-                value={genres}
-                onChange={e => setGenres(e.target.value)}
-                className="search-input"
-                style={{ width: '100%', padding: '9px 12px' }}
-              >
-                <option value="">Any genre (the tempo most tracks share)</option>
-                {genreOptions.map(g => (
-                  <option key={g.value} value={g.value}>{g.value.replace(/_/g, ' ')} ({g.count})</option>
-                ))}
-              </select>
-            ) : (
-              <input
-                type="text"
-                value={genres}
-                onChange={e => setGenres(e.target.value)}
-                placeholder="e.g. techno"
-                className="search-input"
-                style={{ width: '100%', padding: '9px 12px' }}
-              />
+            {/* Genres come from folder names. A library without any has nothing to pick, and a typed
+                name could never match, so the field is fixed to "all tracks" instead of free text. */}
+            <select
+              id="generate-genre"
+              value={genreOptions.length > 0 ? genres : ''}
+              onChange={e => setGenres(e.target.value)}
+              disabled={genreOptions.length === 0}
+              className="search-input"
+              style={{ width: '100%', padding: '9px 12px' }}
+            >
+              <option value="">
+                {genreOptions.length > 0 ? 'Any genre (the tempo most tracks share)' : 'All tracks (this library has no genres)'}
+              </option>
+              {genreOptions.map(g => (
+                <option key={g.value} value={g.value}>{g.value.replace(/_/g, ' ')} ({g.count})</option>
+              ))}
+            </select>
+            {genreOptions.length === 0 && (
+              <div id="generate-genre-hint" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
+                Genres are read from folder names, for example a folder called House or Techno.
+              </div>
             )}
             <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
               Tracks from one tempo window with beat-locked grids, ordered for compatible keys and the energy arc.

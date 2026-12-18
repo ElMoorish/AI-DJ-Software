@@ -42,7 +42,7 @@ hiddenimports += [
     'sklearn.utils._typedefs',
     'acoustid',
     # sidecar modules imported lazily or by name
-    'features', 'genre_infer', 'mood', 'embeddings', 'fingerprint', 'stems', 'structure', 'vocals',
+    'audio_compat', 'features', 'genre_infer', 'mood', 'embeddings', 'fingerprint', 'stems', 'structure', 'vocals',
     'train_specialist_ast',
 ]
 

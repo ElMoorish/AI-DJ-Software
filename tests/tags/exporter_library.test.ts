@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import * as path from 'path';
 import { buildFacetQueries, buildTrackQuery, buildWhere, sortCamelot } from '../../src-electron/database/libraryQuery';
 import {
   alignToHotCues, buildCueSheet, clampTransitionMs, exportRekordboxXml, rekordboxLocation, rekordboxTonality, renderTimeline,
@@ -96,7 +97,7 @@ describe('render timeline, cue sheet and cue-aligned mix points', () => {
   });
 
   it('cue sheet uses MM:SS:FF at the mix points', () => {
-    const cue = buildCueSheet('My Set', 'AI DJ', 'C:\\mixes\\set.mp3', tracks);
+    const cue = buildCueSheet('My Set', 'AI DJ', path.join('mixes', 'set.mp3'), tracks);
     expect(cue).toContain('FILE "set.mp3" MP3');
     expect(cue).toContain('TRACK 02 AUDIO');
     expect(cue).toContain('INDEX 01 01:32:00');                        // 92 s

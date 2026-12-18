@@ -21,6 +21,14 @@ renderer     ──► 8 pads per deck, progress bar, waveform markers; jumps go
 | IPC | `cues:get`, `cues:set`, `cues:delete`, `cues:analyze`, `models:structure-status`; events `cues:progress`, `cues:updated` |
 | Pads hook, pad UI, Settings card | `src/audio/useHotCues.ts`, `MixerBar.tsx`, `SettingsView.tsx` |
 
+### Length limit
+
+Files longer than 30 minutes (recorded sets) are refused with "Too long for beat analysis" before
+they are decoded. The analysis loads the whole track and only one job runs at a time, so a
+three-hour recording took gigabytes of RAM and held up every other track past the app's 10-minute
+job timeout. `AIDJ_MAX_ANALYSIS_MINUTES` changes the limit. Files that cannot be analysed are tried
+once per queue run and do not stop the rest of the queue.
+
 ## Beats and tempo
 
 - **Beat This!** (CPJKU, `final0` checkpoint). It's installed with
@@ -57,7 +65,8 @@ same segmentation.
 
 ## VRAM safety
 
-- Before any GPU work, the sidecar reads `torch.cuda.mem_get_info()`. Beat This! needs
+- Before any GPU work, the sidecar reads `torch.cuda.mem_get_info()` (on a Mac, see
+  [Apple Silicon](#apple-silicon-metal) below). Beat This! needs
   1712 MiB free, and MERT needs 3112 MiB (the budget plus a 512 MiB margin). Below that,
   the model runs on the CPU, and Settings shows the reason.
 - A CUDA out-of-memory error drops the GPU model, clears the CUDA cache and retries on
@@ -67,6 +76,41 @@ same segmentation.
   chunks to bound activation memory.
 - `AIDJ_FORCE_CPU=1` forces the CPU, and `AIDJ_DISABLE_BEAT_THIS=1` forces the librosa
   fallback.
+
+### Apple Silicon (Metal)
+
+On a Mac with Apple Silicon the GPU is PyTorch's Metal backend (`mps`). The same rules apply,
+with these differences:
+
+- **Memory.** The Apple GPU shares the Mac's memory. The budget is checked against what
+  Metal lets the process use (the physical memory when PyTorch does not report a limit)
+  minus what the sidecar already holds on the GPU.
+- **Fallback.** Any error on `mps` retries on the CPU, not only out of memory: an operator
+  Metal does not implement must not drop a track to the librosa tracker or fail a
+  separation. The CPU result is the same (see the figures below).
+- **PyTorch version.** macOS uses PyTorch 2.7.1 (`requirements-release.txt`). 2.2.2, the
+  Windows pin, cannot run these models on `mps`: it has no FFT or complex numbers there,
+  and up to 2.5.1 Metal refuses the first convolution of Demucs.
+- **MERT** stays on the CPU on a Mac: it has not been validated on `mps`.
+- `AIDJ_FORCE_CPU=1` turns the GPU off, as on Windows.
+
+Measured on an M1 Max (64 GB), PyTorch 2.7.1, against the CPU on the same machine:
+
+| Model | Track | CPU | Apple GPU | Difference in the result |
+|---|---|---|---|---|
+| Beat This! | 133 s | 2.2 s | 0.4 s | 194 beats, 52 downbeats: identical times |
+| Demucs htdemucs | 133 s | 48.8 s | 5.3 s | vocal stem differs by −150 dBFS; vocal map identical in all 1329 frames |
+| Demucs htdemucs | 25 s | 11.1 s | 9.6 s (first run) | −171 dBFS; vocal map identical |
+
+Two faults that only showed on macOS are fixed in the sidecar and covered by tests:
+
+- **Deadlock.** NumPy's OpenBLAS keeps a thread pool, and its fork handler waits for that
+  pool. Starting a subprocess (FFmpeg, fpcalc) on one thread while another was inside a
+  matrix product froze the whole sidecar, and every analysis then timed out. `main.py`
+  sets `OPENBLAS_NUM_THREADS=1` on macOS and Linux; analysis time did not change.
+- **Crash.** libsndfile sets up its MP3 decoder without a lock. With two tracks analysed at
+  once, two threads opening their first MP3 together killed the sidecar with a bus error
+  (about one start in three). `audio_compat.py` opens audio files one at a time.
 
 ## The 8 hot cues
 
@@ -99,7 +143,8 @@ Using the pads:
 
 Automated:
 
-- `python -m pytest ml-sidecar/tests` (21 tests): device choice from free VRAM, out-of-memory
+- `python -m pytest ml-sidecar/tests` (51 tests): device choice from free VRAM, the Apple GPU
+  and its retry on the CPU (structure and vocals), one-at-a-time audio opens, out-of-memory
   retry on the CPU, the status report, tempo with missed or quantised beats, librosa tempo
   for 85–140 BPM and downbeat phase for 4 offsets, grid smoothing (under 3 ms, and tempo
   changes and gaps left alone), downbeat regularisation, phrase snapping, the synthetic

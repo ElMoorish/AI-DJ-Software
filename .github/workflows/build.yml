@@ -1,7 +1,8 @@
-name: Release (Windows)
+name: Release (Windows + macOS)
 
-# Push a tag vX.Y.Z (same as package.json "version") to build the installer and publish it
-# to the GitHub Release of that tag. "Run workflow" builds it without publishing.
+# Push a tag vX.Y.Z (same as package.json "version") to build the Windows installer and the
+# macOS (Apple Silicon) disk image and publish both to the GitHub Release of that tag.
+# "Run workflow" builds them without publishing.
 on:
   push:
     tags: ['v*.*.*']
@@ -99,4 +100,97 @@ jobs:
         with:
           name: AI-DJ-Setup-windows
           path: release/*.exe
+          if-no-files-found: error
+
+  # macOS, Apple Silicon. Runs after the Windows job has finished (whatever its result), so the two
+  # never create the GitHub Release at the same moment; it does not need anything Windows built.
+  macos:
+    needs: windows
+    if: ${{ !cancelled() }}
+    runs-on: macos-14
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '20'
+          cache: npm
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: ml-sidecar/requirements-release.txt
+
+      - name: Node dependencies
+        run: npm ci --legacy-peer-deps
+
+      # requirements-release.txt pins the macOS PyTorch (2.7.1, with the Metal GPU backend).
+      - name: Sidecar dependencies (PyTorch with Metal, Demucs, Beat This!)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r ml-sidecar/requirements-release.txt
+          pip install --no-deps https://github.com/CPJKU/beat_this/archive/main.zip
+          pip install pytest
+
+      - name: Cache model weights
+        uses: actions/cache@v4
+        with:
+          path: ml-sidecar/torch_hub
+          key: torch-hub-htdemucs-beatthis-final0-v1
+
+      - name: Model weights (Demucs htdemucs, Beat This! final0)
+        run: python ml-sidecar/prefetch_models.py
+
+      # Built from the pinned FFmpeg source with Rubber Band + LAME linked statically: a Homebrew
+      # ffmpeg cannot be shipped inside an app (scripts/build-ffmpeg-macos.sh).
+      - name: FFmpeg
+        run: |
+          brew install pkgconf rubberband lame mpg123
+          bash scripts/build-ffmpeg-macos.sh
+
+      - name: Sidecar executable
+        run: pyinstaller --noconfirm --distpath ml-sidecar/dist --workpath ml-sidecar/build ml-sidecar/mlsidecar.spec
+
+      - name: Sidecar smoke test (starts, answers /health)
+        run: |
+          AIDJ_ML_KEY=ci ml-sidecar/dist/mlsidecar/mlsidecar &
+          pid=$!
+          ok=0
+          for i in $(seq 1 90); do
+            sleep 2
+            if curl -fsS -H 'X-API-Key: ci' http://127.0.0.1:7433/health > /dev/null 2>&1; then ok=1; break; fi
+          done
+          if [ "$ok" = 1 ]; then
+            v="$(curl -fsS -H 'X-API-Key: ci' http://127.0.0.1:7433/vocals/status)"
+            echo "vocals: $v"
+            echo "models: $(curl -fsS -H 'X-API-Key: ci' http://127.0.0.1:7433/models/status)"
+            echo "$v" | python -c "import json, sys; sys.exit(0 if json.load(sys.stdin)['installed'] else 1)" || { ok=0; echo 'Demucs missing from the bundle'; }
+          fi
+          kill "$pid" || true
+          [ "$ok" = 1 ]
+
+      # AIDJ_FFMPEG: the render tests run for real with the FFmpeg just built (it has Rubber Band).
+      - name: Tests
+        run: |
+          npx vitest run
+          python -m pytest ml-sidecar/tests -q
+        env:
+          AIDJ_FFMPEG: ${{ github.workspace }}/vendor/ffmpeg/darwin-arm64/ffmpeg
+
+      - name: Build and publish disk image
+        run: |
+          npm run build
+          npx electron-builder --mac --publish ${{ startsWith(github.ref, 'refs/tags/v') && 'always' || 'never' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Unsigned for now (ad hoc signature only, scripts/macos-after-pack.js). With a Developer ID
+          # certificate, add CSC_LINK and CSC_KEY_PASSWORD secrets and pass them here.
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AI-DJ-macos-arm64
+          path: release/*.dmg
           if-no-files-found: error

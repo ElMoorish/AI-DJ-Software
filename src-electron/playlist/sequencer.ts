@@ -6,7 +6,7 @@ import { scoreTrack } from './constraint';
 import { planTransition } from './transition';
 import { isCompatible } from './camelot';
 import * as crypto from 'crypto';
-import { buildSet, SetCandidate, GridQuality } from './setBuilder';
+import { buildSet, SetCandidate, GridQuality, genreShortfallMessage } from './setBuilder';
 import { planMix, MixTrackInput } from '../audio/mixPlan';
 const uuidv4 = () => crypto.randomUUID();
 
@@ -304,7 +304,7 @@ export class PlaylistSequencer {
       const exact = rows.filter(r => r.genre_primary && want.has(norm(r.genre_primary)));
       const like = expanded.map(norm);
       pool = exact.length >= 3 ? exact : rows.filter(r => r.genre_primary && like.some(g => norm(r.genre_primary).includes(g)));
-      if (pool.length < 3) throw new Error(`Only ${pool.length} analysed tracks match the genre(s) ${requested.join(', ')}.`);
+      if (pool.length < 3) throw new Error(genreShortfallMessage(pool.length, requested, rows.some(r => r.genre_primary && r.genre_primary !== 'Unknown')));
     }
 
     const parse = <T,>(j: string | null, d: T): T => { try { return j ? JSON.parse(j) : d; } catch { return d; } };

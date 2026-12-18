@@ -13,11 +13,26 @@ if getattr(sys, "frozen", False):
     _bundled_hub = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(sys.executable)), "torch_hub")
     if os.path.isdir(_bundled_hub):
         os.environ.setdefault("TORCH_HOME", _bundled_hub)
+# macOS / Linux: NumPy's OpenBLAS keeps a thread pool, and its fork handler waits for that pool.
+# A subprocess started on one thread (FFmpeg decode, fpcalc) while another thread is inside a
+# matrix product then deadlocks the whole sidecar: every request times out. One BLAS thread
+# means no pool. Set before numpy is imported. Windows has no fork, so it keeps its pool.
+if sys.platform != "win32":
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
+# Apple Silicon: an operator Metal (MPS) does not implement runs on the CPU instead of failing
+# the whole model. Also set before torch is imported. No effect on Windows / Linux.
+if sys.platform == "darwin":
+    os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Security, BackgroundTasks
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel
 import uvicorn
+
+# libsndfile's MP3 decoder setup is not thread-safe: open audio files one at a time.
+import audio_compat
+audio_compat.serialize_soundfile_opens()
 
 # Import analysis modules (graceful failure handled inside each)
 from features import extract_features

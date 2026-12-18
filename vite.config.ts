@@ -5,6 +5,10 @@ import react from "@vitejs/plugin-react";
 export default defineConfig(async () => ({
   plugins: [react()],
 
+  // Relative asset URLs: the packaged app loads dist/index.html over file://, where the default
+  // "/assets/…" points at the root of the disk and the window stays blank.
+  base: './',
+
   // signalsmith-stretch serialises its AudioWorklet processor from function
   // source; esbuild's class-field lowering would inject a `__publicField`
   // helper that does not exist inside the worklet. Serve it untouched, and

@@ -84,14 +84,14 @@ def separate(mix: np.ndarray, progress: Callable[[str, float], None]) -> tuple[n
     from demucs.apply import apply_model
 
     device, _ = structure.pick_device(MIN_FREE_VRAM_MB)
-    for attempt in (device, "cpu") if device == "cuda" else ("cpu",):
+    for attempt in (device, "cpu") if device != "cpu" else ("cpu",):
         try:
             model = _model(attempt)
             wav = torch.from_numpy(mix)
             ref = wav.mean(0)
             mean, std = ref.mean(), ref.std() + 1e-8
             progress("separating", 20)
-            lock = structure._gpu_lock if attempt == "cuda" else threading.Lock()
+            lock = structure._gpu_lock if attempt != "cpu" else threading.Lock()
             with lock, torch.no_grad():
                 out = apply_model(model, ((wav - mean) / std)[None], device=attempt,
                                   shifts=0, split=True, overlap=0.25, progress=False)[0]
@@ -101,14 +101,18 @@ def separate(mix: np.ndarray, progress: Callable[[str, float], None]) -> tuple[n
             # Instrumental = mix − vocals: it adds back to the original exactly, so a hand-over
             # between the mix and its instrumental only ever removes the voice.
             inst = mix - vocals
-            if attempt == "cuda":
-                structure._empty_cuda_cache()
+            if attempt != "cpu":
+                structure._empty_gpu_cache()
             return vocals, inst, attempt
-        except RuntimeError as e:
-            if attempt == "cuda" and structure._is_oom(e):
+        except Exception as e:
+            # CUDA: only out of memory retries on the CPU. Apple GPU (MPS): any error does
+            # (out of memory, an operator Metal lacks); the CPU gives the same stems.
+            if (attempt == "cuda" and isinstance(e, RuntimeError) and structure._is_oom(e)) or attempt == "mps":
                 with _model_lock:
-                    _model_cache.pop(f"{MODEL_NAME}:cuda", None)
-                structure._empty_cuda_cache()
+                    _model_cache.pop(f"{MODEL_NAME}:{attempt}", None)
+                structure._empty_gpu_cache()
+                if attempt == "mps":
+                    print(f"[vocals] Apple GPU (MPS) failed, retrying on CPU: {e}")
                 continue
             raise
     raise RuntimeError("separation failed")

@@ -10,10 +10,12 @@
     "electron:build": "npm run build && electron-builder",
     "dist": "npm run build && electron-builder --publish=never",
     "dist:win": "npm run build && electron-builder --win --publish=never",
+    "dist:mac": "npm run build && electron-builder --mac --publish=never",
     "dist:linux": "npm run build && electron-builder --linux --publish=never",
     "dist:all": "npm run build && electron-builder --win --linux --publish=never",
     "build:sidecar": "python ml-sidecar/prefetch_models.py && pyinstaller --noconfirm --distpath ml-sidecar/dist --workpath ml-sidecar/build ml-sidecar/mlsidecar.spec",
     "ffmpeg:vendor": "node scripts/fetch-ffmpeg.mjs",
+    "ffmpeg:build:mac": "bash scripts/build-ffmpeg-macos.sh",
     "test": "vitest",
     "lint": "eslint src --ext ts,tsx"
   },

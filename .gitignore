@@ -55,6 +55,9 @@ ml-sidecar/models/*.json
 !ml-sidecar/models/manifest.json
 __pycache__/
 *.pyc
+# Local Python environment of the sidecar (README: python -m venv ml-sidecar/venv)
+ml-sidecar/venv/
+.pytest_cache/
 
 # OS
 .DS_Store
